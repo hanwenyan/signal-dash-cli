@@ -1,0 +1,26 @@
+[[sources]]
+id = "accelerate"
+title = "r/accelerate"
+type = "rss"
+url = "https://www.reddit.com/r/accelerate/.rss"
+
+[[sources]]
+id = "techmeme"
+title = "Techmeme"
+type = "rss"
+url = "https://www.techmeme.com/feed.xml"
+
+[[sources]]
+id = "gmail-attention"
+title = "Gmail"
+type = "gmail"
+query = "in:inbox is:unread newer_than:14d -category:promotions -category:social -category:forums"
+max_items = 20
+
+[[sources]]
+id = "local-media"
+title = "Local media"
+type = "local"
+item_title = "AI bubble — video test"
+body = "Press Enter to play. During playback: Space pauses, arrows seek, and q returns to the dashboard."
+video = "/Users/hanwenyan/Downloads/ai_bubble.mp4"
