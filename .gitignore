@@ -2,3 +2,6 @@ dashboard.sqlite3
 dashboard.sqlite3-shm
 dashboard.sqlite3-wal
 __pycache__/
+.media-cache/
+.DS_Store
+dashboard.local.toml

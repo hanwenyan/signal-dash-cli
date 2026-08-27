@@ -16,11 +16,13 @@ from functools import lru_cache
 import hashlib
 import html
 from html.parser import HTMLParser
+import ipaddress
 import json
 import os
 from pathlib import Path
 import queue
 import shutil
+import socket
 import sqlite3
 import ssl
 import struct
@@ -40,8 +42,14 @@ import webbrowser
 import xml.etree.ElementTree as ET
 
 DEFAULT_FEED = "https://www.reddit.com/r/accelerate/.rss"
-TEST_VIDEO = "/Users/hanwenyan/Downloads/ai_bubble.mp4"
-DEFAULT_CONFIG = Path(__file__).with_name("dashboard.toml")
+
+
+def default_config(directory: Path) -> Path:
+    local = directory / "dashboard.local.toml"
+    return local if local.exists() else directory / "dashboard.toml"
+
+
+DEFAULT_CONFIG = default_config(Path(__file__).parent)
 DEFAULT_CACHE = Path(__file__).with_name("dashboard.sqlite3")
 _reddit_token: tuple[str, float] | None = None
 INLINE_IMAGE_COLS = 52
@@ -50,7 +58,10 @@ READER_ACTIONS = (("open", "[ OPEN ORIGINAL ]"), ("copy", "[ COPY LINK ]"))
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_COMMENTS_CACHED = 12
 MAX_IMAGES_CACHED = 8
+MAX_IMAGES_PREFETCHED = 3
 TODAY_SECONDS = 24 * 60 * 60
+VIRTUAL_VIEWS = (("today", "Today"), ("unread", "Unread"), ("saved", "Saved"), ("media", "Media"), ("mail", "Mail"))
+TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "ref_url", "source"}
 
 
 class MediaPane(NamedTuple):
@@ -134,13 +145,18 @@ class TextExtractor(HTMLParser):
         super().__init__()
         self.parts: list[str] = []
         self.images: list[str] = []
+        self.links: list[str] = []
         self.hidden_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
         if tag == "img":
-            values = dict(attrs)
-            if values.get("src"):
+            width, height = (values.get("width") or "").strip(), (values.get("height") or "").strip()
+            tiny = width.isdecimal() and height.isdecimal() and int(width) <= 16 and int(height) <= 16
+            if values.get("src") and not tiny:
                 self.images.append(html.unescape(values["src"] or ""))
+        elif tag == "a" and values.get("href"):
+            self.links.append(html.unescape(values["href"] or ""))
         if tag in {"script", "style"}:
             self.hidden_depth += 1
         elif not self.hidden_depth and tag in self.BLOCKS:
@@ -166,10 +182,81 @@ def html_to_text(value: str) -> str:
 
 
 @lru_cache(maxsize=128)
-def html_image(value: str) -> str:
+def html_images(value: str) -> tuple[str, ...]:
     parser = TextExtractor()
     parser.feed(value)
-    return parser.images[0] if parser.images else ""
+    return tuple(dict.fromkeys(parser.images))
+
+
+@lru_cache(maxsize=128)
+def html_links(value: str) -> tuple[str, ...]:
+    parser = TextExtractor()
+    parser.feed(value)
+    return tuple(dict.fromkeys(parser.links))
+
+
+def item_images(item: dict[str, str]) -> list[str]:
+    try:
+        images = json.loads(item.get("images", "[]"))
+    except json.JSONDecodeError:
+        images = []
+    if not isinstance(images, list):
+        images = []
+    values = [str(value) for value in images if value]
+    if image := item.get("image"):
+        values.insert(0, image)
+    return list(dict.fromkeys(values))
+
+
+def image_prefetch_urls(
+    items: list[dict[str, str]], start: int, excluded: set[str], limit: int
+) -> list[str]:
+    selected: list[str] = []
+    for item in items[start : start + limit]:
+        url = current_media_url(item)
+        if url and url not in excluded and url not in selected:
+            selected.append(url)
+    return selected
+
+
+def media_index(item: dict[str, str]) -> int:
+    return min(max(0, int(item.get("_media_index", "0"))), max(0, len(item_images(item)) - 1))
+
+
+def current_media_url(item: dict[str, str]) -> str:
+    images = item_images(item)
+    return images[media_index(item)] if images else ""
+
+
+def media_label(item: dict[str, str]) -> str:
+    images = item_images(item)
+    labels = ["VIDEO"] if item.get("video") else []
+    if len(images) > 1:
+        labels.append(f"GALLERY {media_index(item) + 1}/{len(images)}")
+    elif images and not labels:
+        labels.append("IMAGE")
+    return " · ".join(labels)
+
+
+def item_status_icons(item: dict[str, str]) -> str:
+    read = "·" if item.get("_read") == "1" else "●"
+    saved = "★" if item.get("_saved") == "1" else " "
+    media = "▶" if item.get("video") else ("▣" if item_images(item) else " ")
+    return read + saved + media
+
+
+def enrich_media(item: dict[str, str]) -> None:
+    images = list(dict.fromkeys([*item_images(item), *html_images(item.get("body", ""))]))
+    if images:
+        item["images"] = json.dumps(images)
+        item["image"] = images[0]
+    if not item.get("video"):
+        item["video"] = next(
+            (link for link in html_links(item.get("body", "")) if urllib.parse.urlparse(link).netloc == "v.redd.it"),
+            "",
+        )
+    if item.get("video") and not images:
+        item["image"] = f"poster:{item['video']}"
 
 
 def clean_reddit_body(value: str) -> str:
@@ -206,29 +293,117 @@ def relative_timestamp(value: str, now: datetime | None = None) -> str:
     return f"{elapsed // 86400}d"
 
 
-def today_items(sources: list[dict[str, object]], now: float | None = None) -> list[dict[str, str]]:
+def story_url(item: dict[str, str]) -> str:
+    if item.get("_kind") not in {None, "", "feed"}:
+        return ""
+    url = item.get("url", "")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+    platform = next((domain for domain in ("reddit.com", "techmeme.com") if host == domain or host.endswith("." + domain)), "")
+    if platform:
+        for link in html_links(item.get("body", "")):
+            try:
+                candidate = urllib.parse.urlsplit(link)
+                candidate_host = (candidate.hostname or "").lower()
+            except ValueError:
+                continue
+            if candidate.scheme in {"http", "https"} and not (
+                candidate_host == platform or candidate_host.endswith("." + platform)
+            ):
+                parsed, host = candidate, candidate_host
+                break
+    if parsed.scheme not in {"http", "https"} or not host:
+        return ""
+    host = host.removeprefix("www.")
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port and port not in {80, 443}:
+        host += f":{port}"
+    path = parsed.path.rstrip("/") or "/"
+    query = sorted(
+        (key, value)
+        for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in TRACKING_QUERY_KEYS
+    )
+    return urllib.parse.urlunsplit(("https", host, path, urllib.parse.urlencode(query), ""))
+
+
+def deduplicate_items(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    result: list[dict[str, str]] = []
+    positions: dict[str, int] = {}
+    for item in items:
+        key = story_url(item)
+        if not key or key not in positions:
+            if key:
+                positions[key] = len(result)
+            result.append(item)
+            continue
+        index = positions[key]
+        current = result[index]
+        grouped = current.get("_group_items")
+        members = list(grouped) if isinstance(grouped, list) else [current]
+        members.append(item)
+        group = dict(current)
+        group["_group_items"] = members  # type: ignore[assignment]
+        group["_dedupe_count"] = str(len(members))
+        group["_source_links"] = json.dumps(
+            [{"source": member.get("source", ""), "url": member.get("url", "")} for member in members]
+        )
+        group["source"] = " + ".join(dict.fromkeys(member.get("source", "") for member in members if member.get("source")))
+        group["url"] = key
+        group["_read"] = "1" if all(member.get("_read") == "1" for member in members) else "0"
+        group["_saved"] = "1" if any(member.get("_saved") == "1" for member in members) else "0"
+        for field in ("_reddit_id", "image", "images", "video"):
+            if not group.get(field):
+                group[field] = next((member.get(field, "") for member in members if member.get(field)), "")
+        result[index] = group
+    return result
+
+
+def view_items(view: str, sources: list[dict[str, object]], now: float | None = None) -> list[dict[str, str]]:
     cutoff = (time.time() if now is None else now) - TODAY_SECONDS
-    items = [
-        item
-        for source in sources
-        if source.get("type") not in {"combined", "local"}
-        for item in source.get("_items", [])
-        if isinstance(item, dict)
-        and item.get("_hidden") != "1"
-        and ((published := timestamp_seconds(str(item.get("published", "")))) is None or published >= cutoff)
-    ]
-    return sorted(items, key=lambda item: timestamp_seconds(item.get("published", "")) or 0, reverse=True)
+    items: list[dict[str, str]] = []
+    for source in sources:
+        if source.get("type") == "combined":
+            continue
+        for item in source.get("_items", []):
+            if not isinstance(item, dict) or item.get("_hidden") == "1":
+                continue
+            published = timestamp_seconds(str(item.get("published", "")))
+            if view == "today" and (source.get("type") == "local" or (published is not None and published < cutoff)):
+                continue
+            if view == "unread" and item.get("_read") == "1":
+                continue
+            if view == "saved" and item.get("_saved") != "1":
+                continue
+            if view == "media" and not (item_images(item) or item.get("video")):
+                continue
+            if view == "mail" and source.get("type") != "gmail":
+                continue
+            items.append(item)
+    return deduplicate_items(sorted(items, key=lambda item: timestamp_seconds(item.get("published", "")) or 0, reverse=True))
 
 
-def demo_items() -> list[dict[str, str]]:
+def search_items(items: list[dict[str, str]], query: str) -> list[dict[str, str]]:
+    items = [item for item in items if item.get("_hidden") != "1"]
+    terms = query.casefold().split()
+    if not terms:
+        return items
     return [
-        {
-            "source": "Local media",
-            "title": "▶ AI bubble — video test",
-            "body": f"Press v to play {TEST_VIDEO} through Kitty graphics.\n\n"
-            "Playback: Space pauses, ←/→ seeks, and q stops the video and returns here.",
-            "video": TEST_VIDEO,
-        },
+        item
+        for item in items
+        if all(
+            term
+            in " ".join(
+                (item.get("title", ""), item.get("sender", ""), item.get("source", ""), html_to_text(item.get("body", "")))
+            ).casefold()
+            for term in terms
+        )
     ]
 
 
@@ -238,12 +413,16 @@ def load_sources(path: Path) -> list[dict[str, str]]:
     if not isinstance(configured, list) or not configured:
         raise ValueError("dashboard.toml must contain at least one [[sources]] entry")
     sources: list[dict[str, str]] = []
+    source_ids: set[str] = set()
     for index, value in enumerate(configured):
         if not isinstance(value, dict):
             raise ValueError("each source must be a TOML table")
         source = {str(key): str(item) for key, item in value.items()}
         source.setdefault("id", f"source-{index + 1}")
         source.setdefault("title", source["id"])
+        if source["id"] in source_ids:
+            raise ValueError(f"duplicate source id: {source['id']}")
+        source_ids.add(source["id"])
         if source.get("type") not in {"rss", "gmail", "local"}:
             raise ValueError(f"source {source['id']} must use type 'rss', 'gmail', or 'local'")
         if source["type"] == "rss" and not source.get("url"):
@@ -341,8 +520,7 @@ def cached_items(connection: sqlite3.Connection, source_id: str) -> list[dict[st
     items: list[dict[str, str]] = []
     for stable_id, payload, read, saved, hidden in rows:
         item = {str(key): str(value) for key, value in json.loads(payload).items()}
-        if not item.get("image") and item.get("body"):
-            item["image"] = html_image(item["body"])
+        enrich_media(item)
         item.update(
             {"_item_id": stable_id, "_source_id": source_id, "_read": str(read), "_saved": str(saved), "_hidden": str(hidden)}
         )
@@ -355,11 +533,30 @@ def set_item_flag(
 ) -> None:
     if flag not in {"read", "saved", "hidden"}:
         raise ValueError("invalid item flag")
-    source_id = item.get("_source_id", source_id)
-    stable_id = item.get("_item_id") or item_id(source_id, item)
+    grouped = item.get("_group_items")
+    targets = grouped if isinstance(grouped, list) else [item]
     with connection:
-        connection.execute(f"UPDATE items SET {flag} = ? WHERE source_id = ? AND item_id = ?", (value, source_id, stable_id))
+        for target in targets:
+            target_source = target.get("_source_id", source_id)
+            stable_id = target.get("_item_id") or item_id(target_source, target)
+            connection.execute(
+                f"UPDATE items SET {flag} = ? WHERE source_id = ? AND item_id = ?", (value, target_source, stable_id)
+            )
+            target[f"_{flag}"] = "1" if value else "0"
     item[f"_{flag}"] = "1" if value else "0"
+
+
+def mark_item_read_on_leave(
+    connection: sqlite3.Connection,
+    source: dict[str, str],
+    item: dict[str, str],
+    previous_index: int,
+    next_index: int,
+) -> int:
+    if next_index == previous_index:
+        return next_index
+    set_item_flag(connection, source["id"], item, "read", True)
+    return next_index - 1 if source.get("view") == "unread" and next_index > previous_index else next_index
 
 
 def load_json(path: Path) -> list[dict[str, str]]:
@@ -426,12 +623,14 @@ def fetch_url(
     data: bytes | None = None,
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> bytes:
+    validate_public_http_url(url)
     request_headers = {"User-Agent": os.getenv("REDDIT_USER_AGENT", "GhosttyDashboard/0.1 (personal reader)")}
     request_headers.update(headers or {})
     request = urllib.request.Request(url, headers=request_headers, data=data)
     macos_ca = Path("/etc/ssl/cert.pem")
     context = ssl.create_default_context(cafile=macos_ca if macos_ca.exists() else None)
-    with urllib.request.urlopen(request, timeout=15, context=context) as response:
+    opener = urllib.request.build_opener(PublicRedirectHandler(), urllib.request.HTTPSHandler(context=context))
+    with opener.open(request, timeout=15) as response:
         length = response.headers.get("Content-Length")
         if length and length.isdecimal() and int(length) > max_bytes:
             raise ValueError(f"response exceeds {max_bytes // (1024 * 1024)} MiB limit")
@@ -441,7 +640,32 @@ def fetch_url(
     return payload
 
 
+def validate_public_http_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must use HTTP(S)")
+    try:
+        addresses = [ipaddress.ip_address(parsed.hostname)]
+    except ValueError:
+        addresses = {
+            ipaddress.ip_address(result[4][0])
+            for result in socket.getaddrinfo(
+                parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+            )
+        }
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("URL resolves to a non-public address")
+
+
+class PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str) -> object:
+        validate_public_http_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def materialize_image(url: str, directory: Path) -> str:
+    if url.startswith("poster:"):
+        return materialize_video_thumbnail(url.removeprefix("poster:"), directory)
     local = Path(urllib.request.url2pathname(urllib.parse.urlparse(url).path)) if url.startswith("file:") else Path(url)
     digest = hashlib.sha256(url.encode()).hexdigest()
     source = directory / f"{digest}.source"
@@ -467,6 +691,38 @@ def materialize_image(url: str, directory: Path) -> str:
             raise RuntimeError(result.stderr.strip() or "image conversion failed")
     finally:
         source.unlink(missing_ok=True)
+    return str(target)
+
+
+def video_thumbnail_command(url: str, output: Path) -> list[str]:
+    return [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-progress",
+        "--skip-download",
+        "--write-thumbnail",
+        "--convert-thumbnails",
+        "png",
+        "--output",
+        str(output),
+        url,
+    ]
+
+
+def materialize_video_thumbnail(url: str, directory: Path) -> str:
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    target = directory / f"{digest}.png"
+    result = subprocess.run(
+        video_thumbnail_command(url, directory / f"{digest}.%(ext)s"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if result.returncode or not target.is_file():
+        target.unlink(missing_ok=True)
+        raise RuntimeError(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "video thumbnail unavailable")
     return str(target)
 
 
@@ -515,8 +771,7 @@ def load_feed(url: str) -> list[dict[str, str]]:
             "published": published,
             "_kind": "feed",
         }
-        if image_url := html_image(cleaned_body):
-            item["image"] = image_url
+        enrich_media(item)
         if post_id := reddit_post_id(link):
             item["_reddit_id"] = post_id
         items.append(item)
@@ -618,7 +873,7 @@ def video_command(
     pane: MediaPane | None = None,
 ) -> list[str]:
     if renderer == "kitty":
-        output = ["--vo=kitty", "--vo-kitty-use-shm=no"]
+        output = ["--vo=kitty", "--vo-kitty-use-shm=no", "--vf=fps=30", "--framedrop=vo"]
         if pane:
             output.extend(
                 [
@@ -635,7 +890,7 @@ def video_command(
             )
     else:
         output = ["--vo=tct", "--vo-tct-algo=half-blocks"]
-    return ["mpv", "--no-config", "--profile=sw-fast", *output, path]
+    return ["mpv", "--no-config", "--profile=sw-fast", "--cache=yes", "--cache-secs=8", *output, path]
 
 
 def pane_layout(width: int) -> tuple[int, int]:
@@ -763,12 +1018,13 @@ def kitty_image_command(path: str, pane: MediaPane) -> str:
 
 @lru_cache(maxsize=64)
 def formatted_preview_lines(
-    source: str, sender: str, age: str, title: str, body: str, has_image: bool, width: int
+    source: str, sender: str, age: str, title: str, body: str, media: str, width: int
 ) -> tuple[tuple[str, int], ...]:
     metadata = " · ".join(filter(None, (source, sender, age)))
     lines: list[tuple[str, int]] = [(metadata, curses.A_DIM), ("", curses.A_NORMAL)]
     lines.extend((line, curses.A_BOLD) for line in textwrap.wrap(title, width))
-    if has_image:
+    if media:
+        lines.append((media, curses.A_DIM | curses.A_BOLD))
         lines.extend([("", curses.A_NORMAL)] * (INLINE_IMAGE_ROWS + 1))
     lines.extend([("", curses.A_NORMAL), ("─" * width, curses.A_DIM), ("", curses.A_NORMAL)])
     for paragraph in html_to_text(body).splitlines():
@@ -784,13 +1040,13 @@ def preview_lines(item: dict[str, str], width: int) -> tuple[tuple[str, int], ..
         relative_timestamp(item.get("published", "")),
         item.get("title", "Untitled"),
         item.get("body", ""),
-        bool(item.get("image")),
+        media_label(item),
         width,
     )
 
 
 def preview_image_row(item: dict[str, str], width: int) -> int:
-    return 3 + len(textwrap.wrap(item.get("title", "Untitled"), width))
+    return 4 + len(textwrap.wrap(item.get("title", "Untitled"), width))
 
 
 def reader_action_at(x: int, left: int) -> int:
@@ -825,7 +1081,7 @@ def inline_image_pane(
     preview_left: int,
 ) -> MediaPane | None:
     row = preview_image_row(item, preview_width) - preview_scroll
-    if not item.get("image") or preview_scroll or row + INLINE_IMAGE_ROWS > visible_rows:
+    if not current_media_url(item) or preview_scroll or row + INLINE_IMAGE_ROWS > visible_rows:
         return None
     return media_pane(
         terminal_cols,
@@ -1018,6 +1274,24 @@ def read_key(window: curses.window, idle_timeout: int = -1) -> int | MouseEvent:
     return -1
 
 
+def prompt_search(stdscr: curses.window) -> str:
+    height, width = stdscr.getmaxyx()
+    label = " Search / "
+    stdscr.addnstr(height - 2, 0, label.ljust(width - 1), width - 1, curses.A_REVERSE)
+    stdscr.move(height - 2, len(label))
+    stdscr.refresh()
+    try:
+        curses.curs_set(1)
+        curses.echo()
+        return stdscr.getstr(height - 2, len(label), width - len(label) - 2).decode(errors="replace").strip()
+    finally:
+        curses.noecho()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+
 def draw(
     stdscr: curses.window,
     sources: list[dict[str, str]],
@@ -1030,6 +1304,7 @@ def draw(
     preview_mode: str,
     comments: list[dict[str, object]] | None,
     reader_action: int = -1,
+    search_query: str = "",
 ) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
@@ -1045,7 +1320,12 @@ def draw(
     tabs = reader_tabs(selected_item, preview_mode, source.get("type", ""))
     headers = [
         (1, sources_end - 2, " SOURCES ", "sources"),
-        (sources_end + 2, items_end - sources_end - 3, f" {source['title'].upper()} ", "items"),
+        (
+            sources_end + 2,
+            items_end - sources_end - 3,
+            f" {source['title'].upper()}{f' /{search_query}' if search_query else ''} ",
+            "items",
+        ),
         (items_end + 2, width - items_end - 3, f" {tabs} ", "preview"),
     ]
     for left, size, label, pane_focus in headers:
@@ -1064,7 +1344,10 @@ def draw(
     source_start = max(0, source_selected - visible + 1)
     for row, listed_source in enumerate(sources[source_start : source_start + visible], start=2):
         index = source_start + row - 2
-        unread = sum(item.get("_read") != "1" for item in listed_source.get("_items", []))
+        listed_items = listed_source.get("_items", [])
+        if listed_source.get("type") != "combined":
+            listed_items = deduplicate_items(listed_items)
+        unread = sum(item.get("_read") != "1" for item in listed_items)
         suffix = str(unread) if unread else ""
         label = ("! " if listed_source.get("_error") else "") + listed_source["title"]
         label = label[: max(1, sources_end - len(suffix) - 4)]
@@ -1076,14 +1359,10 @@ def draw(
     item_start = max(0, item_selected - visible + 1)
     for row, item in enumerate(items[item_start : item_start + visible], start=2):
         index = item_start + row - 2
-        marker = "★" if item.get("_saved") == "1" else ("●" if item.get("_read") != "1" else " ")
-        if item.get("video"):
-            marker = "▶"
-        elif item.get("image"):
-            marker = "▣"
+        icons = item_status_icons(item)
         timestamp = relative_timestamp(item.get("published", ""))
-        title_width = max(1, item_width - len(timestamp) - 3)
-        label = f"{marker} {item.get('title', 'Untitled')[:title_width]}"
+        title_width = max(1, item_width - len(icons) - len(timestamp) - (2 if timestamp else 1))
+        label = f"{icons} {item.get('title', 'Untitled')[:title_width]}"
         if timestamp:
             label = label[: item_width - len(timestamp) - 1].ljust(item_width - len(timestamp) - 1) + " " + timestamp
         style = (curses.A_REVERSE if focus == "items" else curses.A_BOLD) if index == item_selected else curses.A_NORMAL
@@ -1111,12 +1390,14 @@ def draw(
     contextual = ""
     if item.get("url"):
         contextual += "   → Actions   o Open   y Copy"
+    if len(item_images(item)) > 1:
+        contextual += "   ←/→ Gallery"
     if item.get("video"):
         contextual += "   v Video"
     controls = (
-        f" Tab/⇧Tab Pane   ↑↓/jk {action}   Enter Read{contextual}   m Read   s Save   x Hide   r Refresh   ? Help   q Quit "
+        f" Tab/⇧Tab Pane   ↑↓/jk {action}   Enter Open{contextual}   / Search   m Read   s Save   x Hide   r Refresh   ? Help   q Quit "
         if width >= 120
-        else f" Tab/⇧Tab Pane  ↑↓ {action}  Enter Read{contextual}  r Refresh  ? Help  q Quit "
+        else f" Tab/⇧Tab Pane  ↑↓ {action}  Enter Open{contextual}  / Search  r Refresh  ? Help  q Quit "
     )
     stdscr.addnstr(height - 1, 0, controls.ljust(width - 1), width - 1, curses.A_REVERSE)
     stdscr.refresh()
@@ -1129,16 +1410,20 @@ def show_help(stdscr: curses.window, renderer: str) -> None:
         "KEYBOARD",
         "",
         "Click              Focus/select or activate reader buttons",
-        "Double-click item  Read the selected item",
+        "Double-click item  Focus the selected item or play its video",
         "Mouse wheel        Move or scroll the pane under the pointer",
         "Shift-drag         Native Ghostty text selection",
         "← / → or h / l    Focus sources / items / reader",
         "→ in reader       Select Open / Copy; ← moves back",
         "Tab / Shift-Tab   Move forward / backward through panes",
         "↑ / ↓ or j / k    Move within the focused pane",
+        "/                  Search the selected source; empty clears",
         "u / d             Page preview up / down",
         "Tab               Switch Post / Comments",
-        "Enter             Read, play, or activate selected action",
+        "Enter             Focus, play, or activate selected action",
+        "Select next item  Mark the previous item read",
+        "● unread   · read   ★ saved",
+        "▣ image    ▶ video",
         "m                 Toggle read / unread",
         "s                 Toggle saved",
         "x                 Hide from the dashboard",
@@ -1235,11 +1520,13 @@ def _run_ui(
     inline_image = InlineImage()
     mpv_available = bool(shutil.which("mpv"))
     worker = BackgroundWorker()
+    image_worker = BackgroundWorker()
     image_temp = tempfile.TemporaryDirectory(prefix="ghostty-dashboard-")
 
     def cleanup() -> None:
         inline_image.clear()
         worker.close()
+        image_worker.close()
         image_temp.cleanup()
 
     atexit.register(cleanup)
@@ -1247,6 +1534,8 @@ def _run_ui(
     last_click_position = (-1, -1)
     reader_action = -1
     preview_mode = "post"
+    search_query = ""
+    search_source_id = sources[source_selected]["id"]
     comments_cache: OrderedDict[str, list[dict[str, object]]] = OrderedDict()
     image_cache: OrderedDict[str, str] = OrderedDict()
     comment_errors: dict[str, str] = {}
@@ -1258,6 +1547,7 @@ def _run_ui(
     if worker.pending:
         status = "Loading uncached sources in the background…"
     ready_results: list[WorkResult] = []
+    ready_image_results: list[WorkResult] = []
     pending_key: int | MouseEvent | None = None
     last_content_key: tuple[str, str, str, str, str] | None = None
     while True:
@@ -1294,21 +1584,26 @@ def _run_ui(
                     while len(comments_cache) > MAX_COMMENTS_CACHED:
                         comments_cache.popitem(last=False)
                     status = f"Loaded {len(comments_cache[identity])} comments."
-            elif kind == "image":
-                if result.error or not isinstance(result.value, str):
-                    image_errors[identity] = result.error or "image download failed"
-                    status = f"Image unavailable: {image_errors[identity]}"
-                else:
-                    image_cache[identity] = result.value
-                    image_cache.move_to_end(identity)
-                    while len(image_cache) > MAX_IMAGES_CACHED:
-                        _, evicted = image_cache.popitem(last=False)
-                        Path(evicted).unlink(missing_ok=True)
         ready_results = []
+        for result in ready_image_results or image_worker.poll():
+            _, identity = result.key
+            if result.error or not isinstance(result.value, str):
+                image_errors[identity] = result.error or "image download failed"
+            else:
+                image_cache[identity] = result.value
+                image_cache.move_to_end(identity)
+                while len(image_cache) > MAX_IMAGES_CACHED:
+                    _, evicted = image_cache.popitem(last=False)
+                    Path(evicted).unlink(missing_ok=True)
+        ready_image_results = []
         for combined in (candidate for candidate in sources if candidate.get("type") == "combined"):
-            combined["_items"] = today_items(sources)
+            combined["_items"] = view_items(combined.get("view", "today"), sources)
         source = sources[source_selected]
-        items = source.get("_items", [])
+        if source["id"] != search_source_id:
+            search_query, search_source_id = "", source["id"]
+        items = search_items(source.get("_items", []), search_query)
+        if source.get("type") != "combined":
+            items = deduplicate_items(items)
         item_selected = min(item_selected, max(0, len(items) - 1))
         item = items[item_selected] if items else {}
         post_id = item.get("_reddit_id", "")
@@ -1344,11 +1639,12 @@ def _run_ui(
             preview_mode,
             comments,
             reader_action,
+            search_query,
         )
         height, width = stdscr.getmaxyx()
         _, items_end = pane_layout(width)
-        if preview_mode == "post" and item.get("image"):
-            pixel_width, pixel_height = terminal_pixel_size(sys.stdout.fileno(), width, height)
+        pixel_width, pixel_height = terminal_pixel_size(sys.stdout.fileno(), width, height)
+        if preview_mode == "post" and current_media_url(item):
             pane = inline_image_pane(
                 item,
                 width - items_end - 4,
@@ -1361,9 +1657,10 @@ def _run_ui(
                 items_end + 3,
             )
             if pane:
-                image_url = item["image"]
+                image_url = current_media_url(item)
                 if image_url in image_errors:
                     inline_image.clear()
+                    status = f"Image unavailable: {image_errors[image_url]}"
                 elif local_image := image_cache.get(image_url):
                     image_cache.move_to_end(image_url)
                     if not inline_image.show(local_image, pane):
@@ -1371,14 +1668,20 @@ def _run_ui(
                         status = "Image unavailable: terminal graphics failed."
                 else:
                     inline_image.clear()
-                    if worker.submit(("image", image_url), materialize_image, image_url, Path(image_temp.name)):
+                    if image_worker.submit(("image", image_url), materialize_image, image_url, Path(image_temp.name)):
                         status = "Loading image in the background…"
             else:
                 inline_image.clear()
         else:
             inline_image.clear()
+        pending_images = {identity for kind, identity in image_worker.pending if kind == "image"}
+        available = MAX_IMAGES_PREFETCHED - len(pending_images)
+        if available > 0:
+            excluded = set(image_cache) | set(image_errors) | pending_images
+            for image_url in image_prefetch_urls(items, item_selected, excluded, available):
+                image_worker.submit(("image", image_url), materialize_image, image_url, Path(image_temp.name))
         while True:
-            idle_timeout = 100 if worker.pending else -1
+            idle_timeout = 100 if worker.pending or image_worker.pending else -1
             stdscr.timeout(idle_timeout)
             if pending_key is not None:
                 key, pending_key = pending_key, None
@@ -1387,9 +1690,10 @@ def _run_ui(
             if key != -1:
                 break
             ready_results.extend(worker.poll())
-            if ready_results:
+            ready_image_results.extend(image_worker.poll())
+            if ready_results or ready_image_results:
                 break
-        if ready_results:
+        if ready_results or ready_image_results:
             continue
         if key in (ord("q"), 27):
             cleanup()
@@ -1412,6 +1716,10 @@ def _run_ui(
                     len(items),
                     max_scroll,
                 )
+                if focus == "items":
+                    item_selected = mark_item_read_on_leave(
+                        connection, source, item, previous_item, item_selected
+                    )
                 if source_selected != previous_source or item_selected != previous_item:
                     preview_mode = "post"
                 reader_action = -1
@@ -1441,7 +1749,8 @@ def _run_ui(
                 item_start = max(0, item_selected - visible + 1)
                 selected = item_start + mouse_y - 2
                 if selected < len(items):
-                    item_selected, preview_scroll, preview_mode = selected, 0, "post"
+                    item_selected = mark_item_read_on_leave(connection, source, item, item_selected, selected)
+                    preview_scroll, preview_mode = 0, "post"
             elif focus == "preview" and mouse_y == height - 3 and item.get("url"):
                 reader_action = reader_action_at(mouse_x, items_end + 2)
                 if reader_action >= 0:
@@ -1458,10 +1767,17 @@ def _run_ui(
                         play_video(stdscr, item["video"], renderer)
                     else:
                         focus, preview_mode, preview_scroll = "preview", "post", 0
-                    set_item_flag(connection, source["id"], item, "read", True)
             continue
         if key in (ord("h"), curses.KEY_LEFT, ord("l"), curses.KEY_RIGHT):
             delta = -1 if key in (ord("h"), curses.KEY_LEFT) else 1
+            images = item_images(item)
+            index = media_index(item)
+            if focus == "preview" and reader_action < 0 and images and (
+                (delta < 0 and index > 0) or (delta > 0 and index < len(images) - 1)
+            ):
+                item["_media_index"] = str(index + delta)
+                status = media_label(item)
+                continue
             focus, reader_action = horizontal_target(focus, reader_action, delta, bool(item.get("url")))
             status = (
                 f"{READER_ACTIONS[reader_action][1].strip('[] ')} selected. Enter activates."
@@ -1475,6 +1791,8 @@ def _run_ui(
             source_selected, item_selected, preview_scroll = move_vertical(
                 focus, source_selected, item_selected, preview_scroll, 1, len(sources), len(items), max_scroll
             )
+            if focus == "items":
+                item_selected = mark_item_read_on_leave(connection, source, item, previous_item, item_selected)
             if source_selected != previous_source or item_selected != previous_item:
                 preview_mode = "post"
                 reader_action = -1
@@ -1487,6 +1805,8 @@ def _run_ui(
             source_selected, item_selected, preview_scroll = move_vertical(
                 focus, source_selected, item_selected, preview_scroll, -1, len(sources), len(items), max_scroll
             )
+            if focus == "items":
+                item_selected = mark_item_read_on_leave(connection, source, item, previous_item, item_selected)
             if source_selected != previous_source or item_selected != previous_item:
                 preview_mode = "post"
                 reader_action = -1
@@ -1500,7 +1820,7 @@ def _run_ui(
             if focus == "sources":
                 source_selected = 0
             elif focus == "items":
-                item_selected = 0
+                item_selected = mark_item_read_on_leave(connection, source, item, item_selected, 0)
             else:
                 preview_scroll = 0
             preview_mode = "post"
@@ -1510,7 +1830,9 @@ def _run_ui(
                 source_selected = len(sources) - 1
                 item_selected = 0
             elif focus == "items":
-                item_selected = max(0, len(items) - 1)
+                item_selected = mark_item_read_on_leave(
+                    connection, source, item, item_selected, max(0, len(items) - 1)
+                )
             else:
                 preview_scroll = max_scroll
             preview_mode = "post"
@@ -1538,7 +1860,6 @@ def _run_ui(
             else:
                 focus, preview_mode, preview_scroll = "preview", "post", 0
                 status = "Reading in the post pane. Tab opens comments when available."
-            set_item_flag(connection, source["id"], item, "read", True)
         elif key == ord("m") and items:
             mark_read = item.get("_read") != "1"
             set_item_flag(connection, source["id"], item, "read", mark_read)
@@ -1577,13 +1898,18 @@ def _run_ui(
             renderer, status = "kitty", "Kitty raster rendering selected."
         elif key == ord("2"):
             renderer, status = "tct", "TCT half-block character rendering selected."
+        elif key == ord("/"):
+            inline_image.clear()
+            search_query = prompt_search(stdscr)
+            item_selected, preview_scroll, reader_action = 0, 0, -1
+            status = f"Filtered by /{search_query}." if search_query else "Search cleared."
         elif key == ord("?"):
             inline_image.clear()
             show_help(stdscr, renderer)
         elif key == ord("r"):
             inline_image.clear()
             comment_errors.pop(post_id, None)
-            image_errors.pop(item.get("image", ""), None)
+            image_errors.pop(current_media_url(item), None)
             targets = (
                 [candidate for candidate in sources if candidate.get("type") != "combined"]
                 if source.get("type") == "combined"
@@ -1609,7 +1935,7 @@ def self_test() -> None:
 
     assert html_to_text("<h1>Hello</h1><p>A &amp; B</p>") == "Hello\nA & B"
     assert html_to_text("<script>x()</script><p>Visible</p>") == "Visible"
-    assert html_image('<p>Caption</p><img src="https://example.com/a.jpg?x=1&amp;y=2">') == "https://example.com/a.jpg?x=1&y=2"
+    assert html_images('<p>Caption</p><img src="https://example.com/a.jpg?x=1&amp;y=2">') == ("https://example.com/a.jpg?x=1&y=2",)
     assert clean_reddit_body("before<!-- SC_OFF --><p>Actual</p><!-- SC_ON -->after") == "<p>Actual</p>"
     now = datetime.fromisoformat("2026-08-22T16:30:00+00:00")
     timestamp_seconds.cache_clear()
@@ -1673,7 +1999,7 @@ def self_test() -> None:
     wheel_window = FakeWindow([27, *map(ord, "[<65;10;5M"), ord("x")])
     assert coalesce_sgr_wheel(wheel_window, MouseEvent(9, 4, 3)) == (6, ord("x"))
     pane = inline_image_pane(action_item, 106, 0, 36, 180, 40, 3600, 2000, 73)
-    assert pane == MediaPane(73, 7, 180, 40, 1040, 800, 52, 16)
+    assert pane == MediaPane(73, 8, 180, 40, 1040, 800, 52, 16)
     assert inline_image_pane(action_item, 106, 1, 36, 180, 40, 3600, 2000, 73) is None
     kitty = video_command("test.mp4", "kitty", pane)
     assert "--vo=kitty" in kitty and "--vo-kitty-use-shm=no" in kitty and "--vo-kitty-width=1040" in kitty
@@ -1736,7 +2062,7 @@ def self_test() -> None:
         assert materialized != source_path and materialized.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert png_dimensions(str(materialized)) == (1, 1)
         image_command = kitty_image_command(str(materialized), pane)
-        assert image_command.startswith("\0337\033[8;74H\033_G")
+        assert image_command.startswith("\0337\033[9;74H\033_G")
         assert "a=T,f=100,t=f,r=16,C=1,q=2" in image_command
         assert base64.standard_b64encode(os.fsencode(materialized)).decode() in image_command
     cache = open_cache(Path(":memory:"))
@@ -1794,7 +2120,10 @@ def main() -> None:
             if not items:
                 source["_needs_refresh"] = "1"
             source["_items"] = items
-        sources.insert(0, {"id": "__today__", "title": "Today", "type": "combined", "_items": today_items(sources)})
+        sources[:0] = [
+            {"id": f"__{view}__", "title": title, "type": "combined", "view": view, "_items": view_items(view, sources)}
+            for view, title in VIRTUAL_VIEWS
+        ]
         failed = sum(bool(source.get("_error")) for source in sources)
         status = (
             f"Cached content ready. {failed} source{'s' if failed != 1 else ''} unavailable."

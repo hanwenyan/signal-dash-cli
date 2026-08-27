@@ -1,99 +1,61 @@
-# Ghostty dashboard spike
+# Signal Dash CLI
 
-This opens a local-first, three-pane feed reader that inherits Ghostty's
-foreground/background colors. Sources come from `dashboard.toml`; item read,
-saved, and hidden state persists in `dashboard.sqlite3`.
+A local-first, three-pane feed reader for Ghostty. It combines RSS/Atom feeds,
+optional read-only Gmail, Reddit comments, images, and local media while using
+your terminal's existing theme.
 
-```bash
-cd /Users/hanwenyan/Claude/Projects/HWYLMT/ghostty-dashboard
-python3 dashboard.py
-```
+## Quick start
 
-`mpv` is installed. Press `v` on the **AI bubble — video test**
-item to play it through Kitty graphics.
-
-Controls:
-
-- Click to focus/select or activate the reader's explicit action buttons
-- Double-click an item to read it
-- Mouse wheel: navigate or scroll the pane under the pointer
-- `Shift`-drag: use Ghostty's native text selection
-- `Tab`/`Shift-Tab`: move forward/backward through Sources, Items, Post, and Comments
-- `←`/`→` or `h`/`l`: move directly between Sources, Items, and Reader
-- `↑`/`↓` or `j`/`k`: move within the focused pane
-- `u`/`d`: page the post preview up/down
-- `Enter`: read the selected item in-app or play its video
-- `m`: toggle read/unread
-- `s`: toggle saved
-- `x`: hide the selected item from dashboard feeds
-- `o`: always open the selected link
-- `y`: copy the complete original URL
-- `v`: play an item's video
-- `t`: toggle Kitty/TCT video
-- `1`: select Kitty raster video
-- `2`: select TCT half-block character video
-- `g`/`G`: jump to first/last item
-- `r`: refresh the selected source
-- `q`: quit
-- `?`: show all controls
-
-During video playback, `Space` pauses, arrows seek, and `q` stops playback and
-returns to the dashboard. Kitty video stays inside the right preview pane. mpv's
-TCT driver always takes over the terminal, so TCT remains full-screen.
-
-Reddit image posts show a `▣` marker and render automatically inside a padded
-52×16-cell maximum while preserving aspect ratio. `OPEN ORIGINAL` and `COPY LINK` stay together
-at the bottom; press Right from the reader to select them and Enter to activate.
-
-Reddit comments are loaded on demand from the thread's Atom feed and cached for
-the current session. If Reddit blocks anonymous comment feeds, configure a
-read-only Reddit app for full nested threads and scores:
+Requirements: Ghostty and Python 3.11 or newer. There are no required Python
+packages.
 
 ```bash
-export REDDIT_CLIENT_ID='...'
-export REDDIT_CLIENT_SECRET='...'
-export REDDIT_USER_AGENT='ghostty-dashboard/0.1 by u/your_username'
-python3 dashboard.py
+git clone https://github.com/hanwenyan/signal-dash-cli.git
+cd signal-dash-cli
+./dashboard.py
 ```
 
-Reddit voting, account-level saving, and other account actions are not implemented.
+The shared configuration starts with public Reddit and Techmeme feeds, so the
+first launch needs no accounts or credentials. Content and read/save/hide state
+are cached locally in `dashboard.sqlite3`.
 
-Gmail is an intentionally read-only attention feed. It uses the installed `gog`
-client and defaults to unread inbox messages from the last 14 days, excluding
-Promotions, Social, and Forums. Authenticate once with read-only Gmail access:
+## Add your own sources
+
+Create a private local configuration before editing sources:
 
 ```bash
-gog auth credentials ~/Downloads/client_secret_*.json
-gog auth add you@gmail.com --services gmail --readonly
+cp dashboard.toml dashboard.local.toml
 ```
 
-The dashboard never sends, deletes, archives, or marks Gmail messages read.
+`dashboard.local.toml` is ignored by Git and automatically takes precedence.
+Add as many source blocks as you want, then restart the dashboard.
 
-The **Today** source combines the last 24 hours of Reddit, Gmail, and Techmeme
-items. It is a live view over the source caches, so it does not duplicate data.
-
-Configure sources in `dashboard.toml` using only Python's standard library:
+### RSS or Atom
 
 ```toml
 [[sources]]
-id = "accelerate"
-title = "r/accelerate"
+id = "example"
+title = "Example feed"
 type = "rss"
-url = "https://www.reddit.com/r/accelerate/.rss"
+url = "https://example.com/feed.xml"
+```
 
+Reddit communities work without OAuth through their public feeds:
+
+```toml
 [[sources]]
-id = "techmeme"
-title = "Techmeme"
+id = "local-first"
+title = "r/LocalLLaMA"
 type = "rss"
-url = "https://www.techmeme.com/feed.xml"
+url = "https://www.reddit.com/r/LocalLLaMA/.rss"
+```
 
-[[sources]]
-id = "local-media"
-title = "Local media"
-type = "local"
-item_title = "AI bubble — video test"
-video = "/Users/hanwenyan/Downloads/ai_bubble.mp4"
+### Gmail
 
+Gmail is an intentionally read-only attention feed. Install and authenticate
+the `gog` command with read-only Gmail access, then add:
+
+```toml
 [[sources]]
 id = "gmail-attention"
 title = "Gmail"
@@ -102,34 +64,96 @@ query = "in:inbox is:unread newer_than:14d -category:promotions -category:social
 max_items = 20
 ```
 
-Cached content appears immediately on launch. Press `r` when you want to fetch
-fresh content; a failed source retains its last cached items. RSS publication
-times are shown as relative labels such as `12m`, `1h`, and `1d`.
+The dashboard never sends, deletes, archives, or marks Gmail messages read.
+Keep OAuth client files and credentials outside this repository.
 
-Load an RSS/Atom feed:
+### Local media
 
-```bash
-python3 dashboard.py --feed 'https://example.com/feed.xml'
+```toml
+[[sources]]
+id = "local-media"
+title = "Local media"
+type = "local"
+item_title = "Video test"
+video = "/absolute/path/to/video.mp4"
 ```
 
-Load local items, including media:
+`mpv` is optional and enables video playback. `yt-dlp` is optional and enables
+poster thumbnails for compatible video links.
 
-```json
-[
-  {
-    "source": "Gmail",
-    "title": "Newsletter subject",
-    "body": "<h1>HTML body</h1><p>Readable text.</p>",
-    "url": "https://example.com",
-    "image": "/absolute/path/to/image.jpg",
-    "video": "/absolute/path/to/video.mp4"
-  }
-]
-```
+### Let an agent configure it
+
+Give a coding agent this repository and the feeds you want with this prompt:
+
+> Create or update `dashboard.local.toml`. Start from `dashboard.toml` if the
+> local file does not exist. Add the RSS or Atom sources I name using short,
+> stable IDs. Never write credentials, tokens, or OAuth client secrets into the
+> repository. Run `./dashboard.py --self-test` when finished.
+
+Use `./dashboard.py --config /path/to/config.toml` when you want a separate
+configuration instead of the automatic local override.
+
+## Controls
+
+- Click or use `Tab`/`Shift-Tab` to move between Sources, Items, Post, and Comments
+- `←`/`→` or `h`/`l`: move between panes and reader actions
+- `↑`/`↓` or `j`/`k`: select or scroll within the focused pane
+- `Enter`: focus an item, activate a reader action, or play video
+- Mouse wheel: navigate or scroll the pane under the pointer
+- `/`: filter the selected source or view; submit an empty search to clear it
+- `s`: toggle saved; `m`: toggle read; `x`: hide
+- `o`: open the original link; `y`: copy its complete URL
+- `v`: play video; `1`/`2`: select Kitty raster or TCT character video
+- `r`: refresh; `?`: full help; `q`: quit
+
+Moving to another item marks the previous item read. Item rows use fixed status
+columns: `●` unread / `·` read, `★` saved, and `▣` image / `▶` video.
+
+During video playback, `Space` pauses, arrows seek, and `q` stops playback and
+returns to the dashboard. Kitty video stays in the preview pane; mpv's TCT
+driver takes over the terminal.
+
+## How content works
+
+- **Today**, **Unread**, **Saved**, **Media**, and **Mail** are live views over
+  source caches rather than duplicate data.
+- Exact destination URLs are deduplicated across feeds after common tracking
+  parameters are removed. Fuzzy headline matching is intentionally excluded.
+- Images render automatically through Ghostty's Kitty graphics support. Gallery
+  posts show `GALLERY 1/N`; use Left/Right in the reader to change images.
+- Video posts fetch only a poster thumbnail and play on demand.
+- Reddit comments load on demand from the thread's Atom feed and remain cached
+  for the session.
+- Failed sources retain their last cached items.
+
+Optional Reddit OAuth can improve comment access when anonymous feeds are
+blocked:
 
 ```bash
-python3 dashboard.py --json items.json
-python3 dashboard.py --self-test
+export REDDIT_CLIENT_ID='...'
+export REDDIT_CLIENT_SECRET='...'
+export REDDIT_USER_AGENT='signal-dash-cli/0.1 by u/your_username'
+./dashboard.py
+```
+
+## Other inputs
+
+Load one or more feeds without changing the configuration:
+
+```bash
+./dashboard.py --feed 'https://example.com/feed.xml'
+```
+
+Load local JSON containing `{source,title,body,url,image,video}` objects:
+
+```bash
+./dashboard.py --json items.json
+```
+
+## Verify
+
+```bash
+./dashboard.py --self-test
 python3 -m unittest -v test_dashboard.py
 python3 dashboard.py --diagnose-input  # inspect raw scroll/click events
 ```
