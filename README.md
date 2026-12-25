@@ -98,3 +98,7 @@ python3 -m unittest
 
 [docs/REFERENCE.md](docs/REFERENCE.md) describes caching, paging, refresh limits
 and measurements. [IMPROVEMENTS.md](IMPROVEMENTS.md) is the change log.
+
+## License
+
+[MIT](LICENSE)
