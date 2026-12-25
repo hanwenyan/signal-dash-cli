@@ -1,0 +1,68 @@
+"""Complete, text-only product changelogs from fixed official feed endpoints.
+
+Section links are independent, revision-aware updates, not ordinary article
+fragments. No linked documentation, scripts, media or release binaries are read.
+"""
+import hashlib
+import html
+import json
+import re
+from urllib.parse import urlsplit
+
+import date_rules
+import rss_sources
+import claude_products
+
+
+URLS={'codex-updates':'https://learn.chatgpt.com/codex/changelog/rss.xml',
+      'claude-product':claude_products.URL}
+RSS_PROVIDERS=frozenset({'codex-updates'})
+PARSER_VERSION='1'
+MAX_PAGE_BYTES=2*1024*1024
+MAX_NOTES=500
+_ANCHOR=re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}')
+_CONTROLS=re.compile(r'[\x00-\x20\x7f-\x9f]')
+
+
+def _anchor(url):
+    try:
+        parts=urlsplit(url)
+        if (parts.scheme!='https' or parts.hostname not in {'developers.openai.com','learn.chatgpt.com'}
+                or parts.username is not None or parts.password is not None or parts.port is not None
+                or parts.path.rstrip('/') not in {'/codex/changelog','/docs/changelog'}
+                or not _ANCHOR.fullmatch(parts.fragment) or _CONTROLS.search(url)):
+            raise ValueError
+    except ValueError:
+        raise ValueError('Product update lacks a safe official section link; keeping cached content') from None
+    return parts.fragment
+
+
+def parse_updates(provider, payload, *, check=None):
+    if provider not in URLS:
+        raise ValueError('Unknown product changelog provider; keeping cached content')
+    if provider == 'claude-product':
+        return claude_products.parse_updates(payload, check=check)
+    if len(payload)>MAX_PAGE_BYTES:
+        raise ValueError('Product changelog exceeds the 2 MiB limit; keeping cached content')
+    records=rss_sources.parse_feed(payload,check=check)
+    if not records or len(records)>MAX_NOTES:
+        raise ValueError('Product changelog lacks a supported complete update collection; keeping cached content')
+    result,seen=[],set()
+    for record in records:
+        if check is not None:check()
+        title,body,published=record['title'],record['body'],record['published']
+        if (not title.strip() or title=='Untitled' or not body.strip()
+                or body.strip() in {title.strip(), '# '+title.strip()}
+                or date_rules.seconds(published) is None):
+            raise ValueError('Product update lacks a title, text or valid date; keeping cached content')
+        anchor=_anchor(record['url'])
+        if anchor in seen:
+            raise ValueError('Product changelog has duplicate section identities; keeping cached content')
+        seen.add(anchor)
+        # The advertised feed supplies Markdown, not executable HTML. Escape
+        # the complete original text once so literal examples survive reading.
+        digest=hashlib.sha256(json.dumps([title,body],ensure_ascii=False).encode()).hexdigest()
+        result.append({'id':provider+':'+anchor,'title':title,'url':record['url'],
+                       'published':published,'body':html.escape(body),'_kind':'release-note',
+                       '_release_scope':'product','_note_digest':digest,'_date_basis':'publisher RSS date'})
+    return result

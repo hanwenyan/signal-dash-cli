@@ -1,0 +1,94 @@
+# Optional primary filing coverage for core chipmakers, hyperscalers and Oracle.
+# Copy desired blocks into dashboard.local.toml; keep its [sec].contact private.
+# No contact, API key, financial figures, AI relevance inference, or item exclusions.
+# Hourly metadata polling complements the faster investor-news sources.
+
+[[sources]]
+id = "nvidia-filings"
+group = "Business & finance"
+title = "NVIDIA · Filings"
+type = "sec"
+cik = "0001045810"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "amd-filings"
+group = "Business & finance"
+title = "AMD · Filings"
+type = "sec"
+cik = "0000002488"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "intel-filings"
+group = "Business & finance"
+title = "Intel · Filings"
+type = "sec"
+cik = "0000050863"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "microsoft-filings"
+group = "Business & finance"
+title = "Microsoft · Filings"
+type = "sec"
+cik = "0000789019"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "alphabet-filings"
+group = "Business & finance"
+title = "Alphabet · Filings"
+type = "sec"
+cik = "0001652044"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "amazon-filings"
+group = "Business & finance"
+title = "Amazon · Filings"
+type = "sec"
+cik = "0001018724"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "meta-filings"
+group = "Business & finance"
+title = "Meta · Filings"
+type = "sec"
+cik = "0001326801"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "oracle-filings"
+group = "Business & finance"
+title = "Oracle · Filings"
+type = "sec"
+cik = "0001341439"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60
+
+[[sources]]
+id = "broadcom-filings"
+group = "Business & finance"
+title = "Broadcom · Filings"
+type = "sec"
+cik = "0001730168"
+forms = ["10-K", "10-Q", "8-K"]
+limit = 30
+refresh_minutes = 60

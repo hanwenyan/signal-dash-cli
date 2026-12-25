@@ -1,11 +1,419 @@
+# Unread non-mail feed history is retained until reviewed by default.
+# Set retain_unread = false inside a source to prefer 30-day/500-row history.
+# Topics combine sources, not per-article classifications. An empty group is standalone.
 [[sources]]
 id = "accelerate"
+group = "Reddit"
 title = "r/accelerate"
 type = "rss"
 url = "https://www.reddit.com/r/accelerate/.rss"
+# Browse Reddit directly or in Saved, without mixing it into Today / Unread.
+include_in_overview = false
+# Conservative literal matches, not AI judgments. f reveals matching posts.
+# Reddit RSS may omit post flair; category rules only work when supplied.
+exclude_title_terms = ["[meme]", "[memes]", "[shitpost]", "[shitposting]"]
+exclude_categories = ["meme", "memes", "shitpost", "shitposting"]
 
 [[sources]]
 id = "techmeme"
+group = "Daily brief"
 title = "Techmeme"
 type = "rss"
 url = "https://www.techmeme.com/feed.xml"
+
+[[sources]]
+id = "hacker-news"
+group = "Daily brief"
+title = "Hacker News"
+type = "rss"
+url = "https://hnrss.org/frontpage?points=150&count=10"
+
+# Direct announcements are not dependent on Reddit or an aggregator's picks.
+[[sources]]
+id = "openai-news"
+curate = true
+group = "AI labs & APIs"
+title = "OpenAI News"
+type = "rss"
+url = "https://openai.com/news/rss.xml"
+refresh_minutes = 5
+
+[[sources]]
+id = "deepmind-news"
+curate = true
+group = "AI labs & APIs"
+title = "Google DeepMind"
+type = "rss"
+url = "https://deepmind.google/blog/rss.xml"
+refresh_minutes = 5
+
+# Microsoft AI's model/research posts use the public news post type.
+# The general /feed/ is empty; this is separate from company press releases.
+[[sources]]
+id = "microsoft-ai"
+curate = true
+group = "AI labs & APIs"
+title = "Microsoft AI"
+type = "rss"
+url = "https://microsoft.ai/feed/?post_type=new"
+refresh_minutes = 15
+
+[[sources]]
+id = "nvidia-news"
+curate = true
+group = "Business & finance"
+title = "NVIDIA News"
+type = "rss"
+url = "https://nvidianews.nvidia.com/releases.xml"
+
+# Four most recent quarterly-results notices; no reports/media or inferred dates.
+[[sources]]
+id = "nvidia-results"
+title = "NVIDIA · Financial Results"
+group = "Business & finance"
+type = "index"
+provider = "nvidia-results"
+refresh_minutes = 15
+
+# Expert writing and practical agent workflows. No paid X scraper or AI ranking.
+[[sources]]
+id = "simon-workflows"
+group = "Workflows & ideas"
+title = "Simon · Workflows"
+type = "rss"
+# Publisher-curated professional agent workflows; keep the existing source ID.
+url = "https://simonwillison.net/tags/agentic-engineering.atom"
+refresh_minutes = 30
+
+[[sources]]
+id = "mollick"
+group = "Workflows & ideas"
+title = "Ethan Mollick"
+type = "rss"
+url = "https://www.oneusefulthing.org/feed"
+refresh_minutes = 60
+
+[[sources]]
+id = "claude-code-releases"
+group = "Workflows & ideas"
+title = "Claude Code Updates"
+type = "rss"
+url = "https://github.com/anthropics/claude-code/releases.atom"
+refresh_minutes = 30
+
+# Publisher-curated product announcements, not the noisy prerelease tag stream.
+[[sources]]
+id = "codex-updates"
+group = "Workflows & ideas"
+title = "ChatGPT & Codex Updates"
+type = "index"
+provider = "codex-updates"
+refresh_minutes = 60
+
+# Product/Cowork workflow notes, separate from Claude API and Code releases.
+[[sources]]
+id = "claude-product"
+group = "Workflows & ideas"
+title = "Claude · Product Updates"
+type = "index"
+provider = "claude-product"
+refresh_minutes = 60
+
+# Free, unauthenticated X RSS via FxEmbed; unofficial, best-effort coverage.
+# Paused by default: cached posts remain in Paused feeds; no background requests.
+# Set paused = false in an existing source block and restart to resume it.
+[[sources]]
+id = "boris-x"
+paused = true
+group = "Workflows & ideas"
+title = "Boris · X"
+type = "rss"
+url = "https://fxtwitter.com/bcherny/feed.xml?count=20"
+refresh_minutes = 30
+
+[[sources]]
+id = "thariq-x"
+paused = true
+group = "Workflows & ideas"
+title = "Thariq · X"
+type = "rss"
+url = "https://fxtwitter.com/trq212/feed.xml?count=20"
+refresh_minutes = 30
+
+[[sources]]
+id = "pete-x"
+paused = true
+group = "Workflows & ideas"
+title = "Pete · X"
+type = "rss"
+url = "https://fxtwitter.com/steipete/feed.xml?count=20"
+refresh_minutes = 30
+
+[[sources]]
+id = "mollick-x"
+paused = true
+group = "Workflows & ideas"
+title = "Mollick · X"
+type = "rss"
+url = "https://fxtwitter.com/emollick/feed.xml?count=20"
+refresh_minutes = 30
+
+[[sources]]
+id = "mistral-news"
+curate = true
+group = "AI labs & APIs"
+title = "Mistral News"
+type = "rss"
+url = "https://mistral.ai/rss.xml"
+refresh_minutes = 5
+
+[[sources]]
+id = "ft-ai"
+curate = true
+group = "Business & finance"
+title = "FT · AI Business"
+type = "rss"
+url = "https://www.ft.com/artificial-intelligence?format=rss"
+refresh_minutes = 15
+
+# Primary investor announcements, including earnings and transactions.
+[[sources]]
+id = "amd-investor"
+group = "Business & finance"
+title = "AMD · Investor News"
+type = "rss"
+url = "https://ir.amd.com/news-events/press-releases/rss"
+refresh_minutes = 15
+
+[[sources]]
+id = "intel-investor"
+group = "Business & finance"
+title = "Intel · Investor News"
+type = "rss"
+url = "https://www.intc.com/news-events/press-releases/rss"
+refresh_minutes = 15
+
+# Publisher's press-release tag, not the general Microsoft news feed.
+[[sources]]
+id = "microsoft-press"
+curate = true
+group = "Business & finance"
+title = "Microsoft · Press Releases"
+type = "rss"
+url = "https://news.microsoft.com/source/tag/press-releases/feed/"
+refresh_minutes = 15
+
+# Official investor headlines; includes non-AI company announcements.
+[[sources]]
+id = "meta-investor"
+group = "Business & finance"
+title = "Meta · Investor News"
+type = "rss"
+url = "https://investor.atmeta.com/rss/pressrelease.aspx"
+refresh_minutes = 15
+
+# Public investor-page metadata: titles/dates/links, not financial reports.
+[[sources]]
+id = "oracle-investor"
+group = "Business & finance"
+title = "Oracle · Investor News"
+type = "index"
+provider = "oracle-investor"
+refresh_minutes = 15
+
+[[sources]]
+id = "alphabet-investor"
+group = "Business & finance"
+title = "Alphabet · Investor News"
+type = "index"
+provider = "alphabet-investor"
+refresh_minutes = 15
+
+[[sources]]
+id = "amazon-investor"
+group = "Business & finance"
+title = "Amazon · Investor News"
+type = "index"
+provider = "amazon-investor"
+refresh_minutes = 15
+
+# Official page indexes: no third-party RSS bridge or browser runtime.
+[[sources]]
+id = "anthropic-news"
+curate = true
+group = "AI labs & APIs"
+title = "Anthropic News"
+type = "index"
+provider = "anthropic-news"
+refresh_minutes = 5
+
+[[sources]]
+# Keep this ID so saved/read state from the previous engineering index survives.
+id = "anthropic-engineering"
+group = "Workflows & ideas"
+title = "claude.dev"
+type = "rss"
+url = "https://claude.dev/rss.xml"
+refresh_minutes = 30
+
+[[sources]]
+# Stable ID/provider: follows Meta's current research index, retaining old history.
+id = "meta-ai"
+curate = true
+group = "AI labs & APIs"
+title = "Meta AI News"
+type = "index"
+provider = "meta-ai"
+refresh_minutes = 15
+
+# Publisher indexes/widgets: announcement metadata, no article/media downloads.
+[[sources]]
+id = "kimi-research"
+group = "AI labs & APIs"
+title = "Kimi · Research"
+type = "index"
+provider = "kimi-research"
+refresh_minutes = 15
+
+[[sources]]
+id = "cohere-blog"
+curate = true
+group = "AI labs & APIs"
+title = "Cohere · Announcements"
+type = "index"
+provider = "cohere-blog"
+refresh_minutes = 15
+
+[[sources]]
+id = "cohere-api"
+group = "AI labs & APIs"
+title = "Cohere · API Updates"
+type = "index"
+provider = "cohere-api"
+refresh_minutes = 15
+
+[[sources]]
+id = "minimax-news"
+curate = true
+group = "AI labs & APIs"
+title = "MiniMax · News"
+type = "index"
+provider = "minimax-news"
+refresh_minutes = 15
+
+# Model/product launches live in this separate research index, not the news widget.
+[[sources]]
+id = "minimax-research"
+group = "AI labs & APIs"
+title = "MiniMax · Research"
+type = "index"
+provider = "minimax-research"
+refresh_minutes = 15
+
+# Model notices include releases absent from the research/news windows.
+# Reads the public catalogue only, not the linked articles or inference.
+[[sources]]
+id = "minimax-models"
+group = "AI labs & APIs"
+title = "MiniMax · Model Updates"
+type = "index"
+provider = "minimax-models"
+refresh_minutes = 15
+
+# Direct publisher dates cover API-only launches and capability changes.
+[[sources]]
+id = "claude-api"
+group = "AI labs & APIs"
+title = "Claude · Platform Updates"
+type = "index"
+provider = "claude-api"
+refresh_minutes = 15
+
+[[sources]]
+id = "deepseek-api"
+group = "AI labs & APIs"
+title = "DeepSeek · API Updates"
+type = "index"
+provider = "deepseek-api"
+refresh_minutes = 15
+
+# Direct model/API notes complement the broad Mistral news feed.
+[[sources]]
+id = "mistral-api"
+group = "AI labs & APIs"
+title = "Mistral · API Updates"
+type = "index"
+provider = "mistral-api"
+refresh_minutes = 15
+
+# Repository creation metadata is a secondary signal, not a release date.
+[[sources]]
+id = "deepseek-models"
+group = "AI labs & APIs"
+title = "DeepSeek · Models"
+type = "huggingface"
+author = "deepseek-ai"
+limit = 20
+refresh_minutes = 15
+
+[[sources]]
+id = "qwen-models"
+group = "AI labs & APIs"
+title = "Qwen · Models"
+type = "huggingface"
+author = "Qwen"
+limit = 20
+refresh_minutes = 15
+
+# Listed regional/API availability dates, not original worldwide release dates.
+[[sources]]
+id = "modelstudio-models"
+group = "AI labs & APIs"
+title = "Alibaba · Model Availability"
+type = "index"
+provider = "modelstudio-models"
+refresh_minutes = 15
+
+# API-only launches, capability changes, and deprecations from official docs.
+[[sources]]
+id = "openai-api"
+group = "AI labs & APIs"
+title = "OpenAI · API Updates"
+type = "index"
+provider = "openai-api"
+refresh_minutes = 5
+
+[[sources]]
+id = "gemini-api"
+group = "AI labs & APIs"
+title = "Gemini · API Updates"
+type = "index"
+provider = "gemini-api"
+refresh_minutes = 15
+
+[[sources]]
+id = "grok-api"
+group = "AI labs & APIs"
+title = "Grok · API Updates"
+type = "index"
+provider = "grok-api"
+refresh_minutes = 15
+
+# Public company announcements complement API notes, including funding news.
+# No X account/token, paid API, article-page or media requests.
+[[sources]]
+id = "xai-news"
+curate = true
+group = "AI labs & APIs"
+title = "Grok · Company News"
+type = "index"
+provider = "xai-news"
+refresh_minutes = 15
+
+[[sources]]
+id = "zai-api"
+group = "AI labs & APIs"
+title = "Z.ai · Model Updates"
+type = "index"
+provider = "zai-api"
+refresh_minutes = 15
