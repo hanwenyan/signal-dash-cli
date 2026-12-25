@@ -187,9 +187,23 @@ class RefreshBatch:
 @dataclass(frozen=True)
 class Undo:
     targets: tuple
+    flag: str = 'hidden'
 
     def __post_init__(self):
-        if not _pairs(self.targets):raise ValueError('Undo requires immutable row identities')
+        if not _pairs(self.targets) or self.flag not in {'hidden','read'}:
+            raise ValueError('Undo requires immutable row identities')
+
+
+@dataclass(frozen=True)
+class ReadAll:
+    """(source, item, story receipt) of every row unread when the user asked."""
+    targets: tuple
+
+    def __post_init__(self):
+        if (not isinstance(self.targets,tuple) or not self.targets or any(not isinstance(target,tuple) or len(target)!=3
+                or not all(isinstance(value,str) for value in target[:2]) or not isinstance(target[2],(str,type(None)))
+                for target in self.targets)):
+            raise ValueError('mark all read requires immutable row receipts')
 
 
 @dataclass(frozen=True)
@@ -236,7 +250,7 @@ class Effect:
     refreshes: tuple = ()
 
     def __post_init__(self):
-        if (self.kind not in {'refresh','failure','flag','undo','author','observe','refresh-batch'} or
+        if (self.kind not in {'refresh','failure','flag','undo','author','observe','refresh-batch','read-all'} or
                 not isinstance(self.source_id,str) or type(self.count) is not int or self.count<0 or
                 not isinstance(self.error,str) or len(self.error)>1024 or not _pairs(self.targets) or
                 not isinstance(self.sources,tuple) or not all(isinstance(value,str) for value in self.sources) or
@@ -321,7 +335,7 @@ class Jobs:
             identities=(command.source_id,)
         elif isinstance(command,RefreshBatch):identities=tuple(part.source_id for part in command.commands)
         elif isinstance(command,flag_writes.FlagWrite):identities=tuple(target.source_id for target in command.targets)
-        elif isinstance(command,Undo):identities=tuple(identity for identity,_ in command.targets)
+        elif isinstance(command,(Undo,ReadAll)):identities=tuple({target[0] for target in command.targets})
         elif command is None:identities=()
         else:raise ValueError('unsupported cache mutation command')
         if any(identity not in self._sources for identity in identities):raise ValueError('cache command targets a source outside this session')
@@ -405,11 +419,18 @@ class Jobs:
                     accepted=flag_writes.apply(connection,command)
                     effects.append(Effect('flag',targets=targets if accepted else ()))
                     return accepted
+                if isinstance(command,ReadAll):
+                    changed=flag_writes.mark_all_read(connection,command.targets)
+                    effects.append(Effect('read-all',count=len(changed),targets=changed))
+                    return bool(changed)
                 if isinstance(command,Undo):
                     undo=HideUndo()
-                    undo.targets=command.targets
+                    undo.remember(command.targets,command.flag)
                     restored=undo.restore(connection)
-                    first=((restored.bookmark['_source_id'],restored.bookmark['_item_id']),) if restored.bookmark else ()
+                    # Return to a restored hidden post, but keep the reader's
+                    # place when a whole list becomes unread again.
+                    first=(((restored.bookmark['_source_id'],restored.bookmark['_item_id']),)
+                           if restored.bookmark and command.flag=='hidden' else ())
                     effects.append(Effect('undo',count=restored.count,targets=first,sources=tuple(sorted(restored.sources))))
                     return bool(restored.count)
                 source=self._sources[command.source_id].mapping()

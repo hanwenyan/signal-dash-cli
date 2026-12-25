@@ -7,6 +7,8 @@ group = "Reddit"
 title = "r/accelerate"
 type = "rss"
 url = "https://www.reddit.com/r/accelerate/.rss"
+# Reddit ended public RSS in November 2026. Cached posts stay readable.
+paused = true
 # Browse Reddit directly or in Saved, without mixing it into Today / Unread.
 include_in_overview = false
 # Conservative literal matches, not AI judgments. f reveals matching posts.

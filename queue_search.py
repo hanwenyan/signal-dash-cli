@@ -170,6 +170,9 @@ class MatchedRows(Sequence):
     def __len__(self):
         return len(self.identities)
 
+    def unread_targets(self):
+        return self.rows.unread_targets(self.identities)
+
     def cached_item(self,index):
         if type(index) is not int or index<0 or self.rows.token!=self._token:return None
         start=index//PAGE_SIZE*PAGE_SIZE

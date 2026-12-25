@@ -1,4 +1,4 @@
-"""One session-local hide receipt: exact row identities, never article bodies."""
+"""One session-local receipt for the last hide or mark-all-read: row identities only."""
 from dataclasses import dataclass
 
 
@@ -11,10 +11,10 @@ class RestoredHide:
 
 class HideUndo:
     def __init__(self):
-        self.targets = ()
+        self.clear()
 
     def clear(self):
-        self.targets = ()
+        self.targets, self.flag = (), 'hidden'
 
     def capture(self, connection, source_id, item, item_id):
         if item.get('_kind') == 'health':
@@ -29,18 +29,19 @@ class HideUndo:
         return tuple(target for target in targets if connection.execute(
             'SELECT hidden FROM items WHERE source_id=? AND item_id=?', target).fetchone() == (0,))
 
-    def remember(self, targets):
+    def remember(self, targets, flag='hidden'):
         # Publish only after the hide transaction succeeds. A failed/empty hide
         # keeps the preceding successful receipt available.
         if targets:
-            self.targets = targets
+            self.targets, self.flag = targets, flag
 
     def restore(self, connection):
         restored = []
+        flag = {'hidden': 'hidden', 'read': 'read'}[self.flag]
         with connection:
             for identity in self.targets:
                 cursor = connection.execute(
-                    'UPDATE items SET hidden=0 WHERE source_id=? AND item_id=? AND hidden=1', identity)
+                    f'UPDATE items SET {flag}=0 WHERE source_id=? AND item_id=? AND {flag}=1', identity)
                 try:
                     if cursor.rowcount:
                         restored.append(identity)

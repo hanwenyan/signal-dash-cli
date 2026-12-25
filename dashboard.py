@@ -78,6 +78,7 @@ import source_audit
 import source_groups
 import story_keys
 import story_urls
+import cell_text
 import source_transport
 import http_client
 from http_client import SourceNotModified, http_user_agent, safe_http_validator, http_response_metadata, validate_public_http_url
@@ -819,6 +820,38 @@ def source_health_status(source: dict[str, str], now: float | None = None) -> st
     return "OK"
 
 
+STALLED_DAYS = 3
+
+
+def stalled_days(source: dict[str, str], now: float | None = None) -> int:
+    """Whole days a failing source has gone without a successful refresh.
+
+    Zero below STALLED_DAYS: a short outage usually clears itself. Longer ones
+    here have meant a redesigned page or a closed feed, which retries never fix.
+    """
+    if not source.get("_error") or source_groups.paused(source):
+        return 0
+    try:
+        days = int(((time.time() if now is None else now) - float(source.get("_refreshed_at") or "nan")) // 86400)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return days if days >= STALLED_DAYS else 0
+
+
+def warning_label(sources: list[dict[str, str]], width: int) -> str:
+    """Count unhealthy sources and name the one that has been silent longest."""
+    active = [source for source in sources if source.get("type") != "combined" and not source_groups.paused(source)]
+    warnings = sum(bool(source.get("_error")) or source_health_status(source) in {"OVERDUE", "NEVER", "UNKNOWN"}
+                   for source in active)
+    if not warnings:
+        return ""
+    label = f"{warnings} source warning{'s' if warnings != 1 else ''}"
+    worst = max(active, key=stalled_days)
+    if width >= 120 and (days := stalled_days(worst)):
+        label += f" ({cell_text.clip(worst['title'], 24)} silent {days}d)"
+    return label + " · i Health"
+
+
 def health_age(value: str, now: float) -> str:
     """Publication age, not fetch health or an assumed publication schedule."""
     if not value:
@@ -913,6 +946,10 @@ def source_health_item(source: dict[str, str], now: float) -> dict[str, str]:
         f"Status: {state}",
         f"Last successful refresh: {health_timestamp(source.get('_refreshed_at', ''), now)}",
         f"Last attempt: {health_timestamp(source.get('_checked_at', ''), now)}",
+        *([f"Not updating for {days} days."] if (days := stalled_days(source, now)) else []),
+        *(["Reddit ended its public RSS feeds in November 2026. Set paused = true for this source in your config to stop retries; cached posts stay readable."]
+          if source.get("_error") and source.get("type") == "rss" and story_urls.platform(source.get("url", "")) == "reddit.com"
+          else ["Retrying is unlikely to help: the publisher probably changed or closed this page."] if days else []),
         f"{newest_kind} (last fetch): {newest_label}",
         f"Items in last fetch: {source.get('_item_count') or 'not recorded'}",
         *source_window_lines(source, now),
@@ -2607,8 +2644,8 @@ def load_comments(post_id: str) -> list[dict[str, object]]:
     try:
         return parse_comment_feed(fetch_url(f"https://www.reddit.com/comments/{post_id}.rss"))
     except urllib.error.HTTPError as exc:
-        if exc.code in {403, 429}:
-            raise RuntimeError("Reddit blocked anonymous comments; configure Reddit OAuth") from exc
+        if exc.code in {403, 404, 429}:
+            raise RuntimeError("Reddit no longer serves comments anonymously. Press o to read them in your browser, or configure Reddit OAuth.") from exc
         raise
 
 
@@ -2846,9 +2883,9 @@ def preview_header_lines(
     metadata = " · ".join(filter(None, (hint, source,
                                        sender, age, "filtered" if reason else "")))
     lines: list[tuple[str, int]] = [(metadata, curses.A_DIM)]
-    lines.extend((line, curses.A_DIM) for line in textwrap.wrap(brief_reason, width))
+    lines.extend((line, curses.A_DIM) for line in cell_text.wrap(brief_reason, width))
     lines.append(("", curses.A_NORMAL))
-    lines.extend((line, curses.A_BOLD) for line in textwrap.wrap(title, width))
+    lines.extend((line, curses.A_BOLD) for line in cell_text.wrap(title, width))
     if media:
         lines.append((media, curses.A_DIM | curses.A_BOLD))
         if preview_error:
@@ -2876,7 +2913,7 @@ def formatted_preview_lines(
     lines = list(preview_header_lines(source, sender, age, title, media, width, reason, preview_error, media_rows,
                                       headline_match, brief_reason))
     for paragraph in html_to_text(body).splitlines():
-        lines.extend((line, curses.A_NORMAL) for line in (textwrap.wrap(paragraph, width) or [""]))
+        lines.extend((line, curses.A_NORMAL) for line in (cell_text.wrap(paragraph, width) or [""]))
         lines.append(("", curses.A_NORMAL))
     return tuple(lines)
 
@@ -2918,7 +2955,7 @@ def preview_failure_hint(item: dict[str, str]) -> str:
 
 
 def preview_image_row(item: dict[str, str], width: int) -> int:
-    return 4 + len(textwrap.wrap(item.get("title", "Untitled"), width)) + len(textwrap.wrap(item.get('_brief_reason', ''), width))
+    return 4 + len(cell_text.wrap(item.get("title", "Untitled"), width)) + len(cell_text.wrap(item.get('_brief_reason', ''), width))
 
 
 def inline_image_rows(item: dict[str, str], width: int, visible_rows: int, *, expanded: bool = False) -> int:
@@ -2947,7 +2984,7 @@ def activate_reader_action(item: dict[str, str], index: int) -> str:
     if not url:
         return "No link on this item."
     if READER_ACTIONS[index][0] == "open":
-        return "Opened the original link." if webbrowser.open(url) else "Could not open the link."
+        return "Opened the original link." if webbrowser.open(url) else "Could not open a browser. y copies the link instead."
     if shutil.which("pbcopy"):
         subprocess.run(["pbcopy"], input=url.encode(), check=False)
         return "Copied the complete original URL."
@@ -3228,37 +3265,60 @@ def horizontal_target(focus: str, reader_action: int, delta: int, has_url: bool)
 
 
 def prompt_search(stdscr: curses.window) -> str | None:
+    """Enter returns the query (empty clears); Esc or a resize returns None."""
     height, width = stdscr.getmaxyx()
-    label = " Search / "
-    if height < 2 or width <= len(label) + 2:
+    label, value = " Search / ", ""
+    room = width - len(label) - 2
+    if height < 2 or room <= 0:
         return None
     try:
         stdscr.addnstr(height - 2, 0, label.ljust(width - 1), width - 1, curses.A_REVERSE)
-        stdscr.move(height - 2, len(label))
-        stdscr.refresh()
+        stdscr.addnstr(height - 1, 0, " Enter Search  Esc Cancel  Empty clears the search".ljust(width - 1), width - 1, curses.A_DIM)
         try:
             curses.curs_set(1)
         except curses.error:
             pass
-        curses.echo()
         # The main input loop polls background work. A search needs to wait
-        # for Enter instead of treating that short timeout as an empty query.
+        # for a key instead of treating that short timeout as an empty query.
         stdscr.timeout(-1)
-        value = stdscr.getstr(height - 2, len(label), width - len(label) - 2)
-        if stdscr.getmaxyx() != (height, width):
-            return None  # ncurses can return a partial line after a resize.
-        return value.decode(errors="replace").strip()
+        while True:
+            stdscr.addnstr(height - 2, len(label), cell_text.pad(value, room), room, curses.A_REVERSE)
+            stdscr.move(height - 2, len(label) + cell_text.cells(value))
+            stdscr.refresh()
+            key = stdscr.get_wch()
+            if key == curses.KEY_RESIZE or stdscr.getmaxyx() != (height, width):
+                return None
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return value.strip()
+            if key == "\x1b":
+                # A lone Esc cancels. Mouse reports and arrow keys also start
+                # with Esc, but their remaining bytes are already waiting.
+                stdscr.timeout(25)
+                try:
+                    stdscr.get_wch()
+                except curses.error:
+                    return None
+                try:
+                    while True:
+                        stdscr.get_wch()
+                except curses.error:
+                    stdscr.timeout(-1)
+            elif key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                value = value[:-1]
+            elif key == "\x15":  # Ctrl-U
+                value = ""
+            elif isinstance(key, str) and key.isprintable() and cell_text.cells(value + key) <= room:
+                value += key
     except curses.error:
         return None  # A resize can interrupt the prompt; retain the old query.
     finally:
-        curses.noecho()
         try:
             curses.curs_set(0)
         except curses.error:
             pass
 
 
-def controls_text(width: int, focus: str, item: dict[str, str], group_toggle: bool = False, author_available: bool = False, preview_mode: str = "post", undo_available: bool = False) -> str:
+def controls_text(width: int, focus: str, item: dict[str, str], group_toggle: bool = False, author_available: bool = False, preview_mode: str = "post", undo_available: bool | str = False) -> str:
     if width < WIDE_COLUMNS:
         navigation = {'sources': '↑↓ Source  → Items', 'items': '← Back  ↑↓ Select  → Read',
                       'preview': '← Items  ↑↓ Scroll'}[focus]
@@ -3278,7 +3338,7 @@ def controls_text(width: int, focus: str, item: dict[str, str], group_toggle: bo
             parts.remove('r Refresh')
         parts.insert(3, 'a Authors')
     if undo_available:
-        parts.insert(3, 'z Undo hide')
+        parts.insert(3, 'z Undo read' if undo_available == 'read' else 'z Undo hide')
         # Recovery stays discoverable even when the terminal is narrow.
         for label in ('r Refresh', 'i Health', 'f Filters'):
             if len('  '.join(parts)) + 2 > width - 1 and label in parts:
@@ -3344,7 +3404,8 @@ def draw(
     sidebar: source_groups.Sidebar | None = None,
     author_panel: AuthorPanel | None = None,
     preview_error: str = "",
-    undo_available: bool = False,
+    undo_available: bool | str = False,
+    question: bool = False,
     restart_notice: str = "",
     flush: bool = True,
     metadata_pending: bool = False,
@@ -3434,10 +3495,10 @@ def draw(
         badge = "! " if any(member.get('_error') and not source_groups.paused(member) for member in members) else "* " if states & {"UPDATING", "QUEUED"} else "~ " if states & {"OVERDUE", "NEVER", "UNKNOWN"} else ""
         disclosure = ('v ' if index in sidebar.expanded else '> ') if sidebar and index in sidebar.children else ''
         label = '  ' * entry.depth + disclosure + badge + entry.label
-        label = label[: max(1, source_width - len(suffix) - 4)]
-        line = f" {label}{suffix.rjust(max(1, source_width - len(label) - 3))} "
+        label = cell_text.clip(label, max(1, source_width - len(suffix) - 4))
+        line = f" {label}{suffix.rjust(max(1, source_width - cell_text.cells(label) - 3))} "
         style = (curses.A_REVERSE if focus == "sources" else curses.A_BOLD) if index == source_selected else curses.A_NORMAL
-        stdscr.addnstr(row, 1, line.ljust(source_width - 2), source_width - 2, style)
+        stdscr.addnstr(row, 1, cell_text.pad(line, source_width - 2), source_width - 2, style)
 
     item_start = source_groups.viewport_start(item_selected, len(items), visible, items_top)
     list_rows = () if compact and focus != 'items' else items[item_start : item_start + visible]
@@ -3447,11 +3508,11 @@ def draw(
         timestamp = (item.get("_health_age", "") if item.get("_kind") == "health"
                      else item.get("_brief_age") or relative_timestamp(item.get("published", "")))
         title_width = max(1, item_width - len(icons) - len(timestamp) - (2 if timestamp else 1))
-        label = f"{icons} {item.get('title', 'Untitled')[:title_width]}"
+        label = f"{icons} {cell_text.clip(item.get('title', 'Untitled'), title_width)}"
         if timestamp:
-            label = label[: item_width - len(timestamp) - 1].ljust(item_width - len(timestamp) - 1) + " " + timestamp
+            label = cell_text.pad(label, item_width - len(timestamp) - 1) + " " + timestamp
         style = (curses.A_REVERSE if focus == "items" else curses.A_BOLD) if index == item_selected else curses.A_NORMAL
-        stdscr.addnstr(row, sources_end + 2, label.ljust(item_width), item_width, style)
+        stdscr.addnstr(row, sources_end + 2, cell_text.pad(label, item_width), item_width, style)
 
     preview_width = width - items_end - 4
     empty_title = "Searching…" if search_pending else "Search unavailable" if search_error else "No matching items"
@@ -3496,7 +3557,7 @@ def draw(
     max_scroll = max(0, len(lines) - preview_visible) if reader_shown else preview_scroll
     preview_scroll = min(preview_scroll, max_scroll)
     for row, (line, style) in enumerate(lines[preview_scroll : preview_scroll + preview_visible], start=2):
-        stdscr.addnstr(row, items_end + 2, line, preview_width, style)
+        stdscr.addnstr(row, items_end + 2, cell_text.clip(line, preview_width), preview_width, style)
     toolbar_row = preview_image_row(item, preview_width) - preview_scroll
     if (reader_shown and author_panel is None and preview_mode == 'post' and not metadata_pending and not metadata_error
             and 2 <= toolbar_row < 2 + preview_visible):
@@ -3513,12 +3574,8 @@ def draw(
 
     total=metadata_count if metadata_count is not None else len(items)
     position = f"{item_selected + 1}/{total}" if total else "0/0"
-    warnings = sum(
-        bool(candidate.get("_error")) or source_health_status(candidate) in {"OVERDUE", "NEVER", "UNKNOWN"}
-        for candidate in sources if candidate.get("type") != "combined" and not source_groups.paused(candidate)
-    )
-    if warnings:
-        status = f"{warnings} source warning{'s' if warnings != 1 else ''} · i Health | {status}"
+    if not question and (warnings := warning_label(sources, width)):
+        status = f"{warnings} | {status}"
     status_left, status_room = 1, width - len(position) - 3
     if restart_notice:
         prefix = restart_notice + " | "
@@ -3573,8 +3630,9 @@ def help_lines(renderer: str) -> tuple[str, ...]:
         "▣ image    ▶ video",
         "m                 Toggle read / unread",
         "s                 Toggle saved",
+        "M                 Mark everything in this view read (M again confirms)",
         "x                 Hide from the dashboard",
-        "z                 Undo the last hide (this session only)",
+        "z                 Undo the last hide or mark-all-read (this session)",
         "o                 Always open the original link",
         "y                 Copy the complete original URL",
         "Images            Render automatically in the reader",
@@ -3770,6 +3828,7 @@ def _run_ui_loop(
         metadata=metadata_pages.Pages(body_store.readonly_uri,queues,deduplicate_items,pin=pin)
         cleanup.callback(metadata.close)
     hide_undo = HideUndo()
+    read_all = None  # (scope, frozen receipts, prompt) waiting for a confirming second M.
     cleanup.callback(hide_undo.clear)
     search_results = (queue_search.QueueSearch(extract_text=search_body_text, deduplicate=deduplicate_items,
                                              worker_factory=BackgroundWorker) if queues else ArchiveSearch())
@@ -3914,12 +3973,15 @@ def _run_ui_loop(
                 if event.message and not (event.accepted and command.flag=='read' and
                         focus=='preview' and reader_action>=0 and not quitting):
                     status=event.message
+            elif isinstance(command,cache_jobs.ReadAll):
+                if event.accepted and effect:hide_undo.remember(effect.targets,'read')
+                status=event.message
             elif isinstance(command,cache_jobs.Undo):
                 if event.accepted or effect is not None:
                     if hide_undo.targets==command.targets:hide_undo.clear()
                     if effect and effect.targets:
                         selection_to_restore=dict(zip(('_source_id','_item_id'),effect.targets[0]))
-                    preview_mode,preview_scroll,reader_action='post',0,-1
+                    if command.flag=='hidden':preview_mode,preview_scroll,reader_action='post',0,-1
                 if event.message:status=event.message
             elif isinstance(command,cache_jobs.Author):
                 if event.accepted and author_panel is not None and author_panel.source_id==command.source_id:
@@ -4460,7 +4522,8 @@ def _run_ui_loop(
             sidebar,
             author_panel,
             preview_error=preview_failure_hint(item) if current_media_url(item) in image_errors else "",
-            undo_available=bool(hide_undo.targets),
+            undo_available=hide_undo.flag if hide_undo.targets else False,
+            question=read_all is not None and status == read_all[2],
             restart_notice=restart_notice.message if restart_notice is not None else "",
             flush=not bool(writes),
             metadata_pending=metadata_loading,
@@ -4645,6 +4708,8 @@ def _run_ui_loop(
                     status='Item changed. Review it and retry the action.'
                     continue
         if key in (ord('g'),ord('G'),ord('/')):metadata_anchor=None
+        if read_all is not None and key != ord('M'):
+            read_all, status = None, 'Nothing marked read.'
         if key == ord('a') and author_panel is None:
             owner = author_mutes.owner(source, item, sources)
             if owner is None:
@@ -4941,6 +5006,24 @@ def _run_ui_loop(
             mark_read = item.get("_read") != "1"
             if change_flag('read', mark_read):
                 status = "Marked read." if mark_read else "Marked unread."
+        elif key == ord('M'):
+            # Two presses: the first freezes and counts the rows now listed,
+            # so posts that arrive before the second are never marked unseen.
+            scope = source['id'], search_query, include_filtered
+            if not writes or not hasattr(items, 'unread_targets'):
+                status = 'Mark all read works in feed lists. Open a feed, topic or Unread first.'
+            elif read_all is not None and (read_all[0], read_all[2]) == (scope, status):
+                pending_action(cache_jobs.ReadAll(read_all[1]))
+                read_all = None
+            elif targets := items.unread_targets():
+                stories = len({(target[2] or target[:2]) for target in targets})
+                where = source['title'] + (f' matching /{search_query}' if search_query else '')
+                status = (f"M again marks {stories:,} post{'s' if stories != 1 else ''} read in {where}. Any other key cancels."
+                          if stdscr.getmaxyx()[1] >= WIDE_COLUMNS else f"M again marks {stories:,} read; other keys cancel.")
+                # A later status message replaces the question, so M must ask again.
+                read_all = scope, targets, status
+            else:
+                status = 'Nothing unread here.'
         elif key == ord("s") and items:
             saved = item.get("_saved") != "1"
             if change_flag('saved', saved):
@@ -4954,8 +5037,8 @@ def _run_ui_loop(
         elif key == ord('z'):
             if writes:
                 if writes.hide_pending:status='Wait for the hide to finish, then z to undo.'
-                elif hide_undo.targets:pending_action(cache_jobs.Undo(hide_undo.targets))
-                else:status='Nothing to undo. z restores the last hide in this session.'
+                elif hide_undo.targets:pending_action(cache_jobs.Undo(hide_undo.targets,hide_undo.flag))
+                else:status='Nothing to undo. z restores the last hide or mark-all-read in this session.'
                 continue
             if not hide_undo.targets:
                 status = "Nothing to undo. z restores the last hide in this session."
@@ -4976,17 +5059,11 @@ def _run_ui_loop(
             preview_mode, preview_scroll, reader_action = 'post', 0, -1
             status = 'Hide undone. Existing filters still apply.' if restored.count else 'Nothing left to restore from that hide.'
         elif key == ord("o"):
-            url = item.get("url")
             frame_stack.close()
-            status = "Opened in the default browser." if url and webbrowser.open(url) else "No link on this item."
+            status = activate_reader_action(item, 0)
         elif key == ord("y"):
-            url = item.get("url")
-            if url and shutil.which("pbcopy"):
-                frame_stack.close()
-                subprocess.run(["pbcopy"], input=url.encode(), check=False)
-                status = "Copied the complete original URL."
-            else:
-                status = "No link on this item."
+            frame_stack.close()
+            status = activate_reader_action(item, 1)
         elif key in (ord("v"), ord("V")):
             video = item.get("video")
             if video:

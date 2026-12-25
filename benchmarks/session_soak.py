@@ -392,6 +392,7 @@ def run(seconds=300, records=5000, source_count=8, pace_ms=100, trace=False, out
                 self.phase = 0
                 self.last_key_at = None
                 self.search_toggle = False
+                self.typed = deque()
                 self.actions = [
                     '\x1b[<0;3;3M', '\x1b[<0;45;10M', '\x1b[<65;45;10M', '\x1b[C',
                     '\x1b[<65;120;10M', '\x1b[<64;120;10M', '\x1b[D', 'j', 's', 's', 'm',
@@ -410,10 +411,12 @@ def run(seconds=300, records=5000, source_count=8, pace_ms=100, trace=False, out
                 if attribution:
                     attribution.mark('status_refresh_before_full_draw')
                 return super().refresh()
-            def getstr(self, *args):
-                counts['searches'] += 1
-                self.search_toggle = not self.search_toggle
-                return b'probehit' if self.search_toggle else b''
+            def get_wch(self):
+                if not self.typed:
+                    counts['searches'] += 1
+                    self.search_toggle = not self.search_toggle
+                    self.typed.extend('probehit\n' if self.search_toggle else '\n')
+                return self.typed.popleft()
             def getch(self):
                 if self.keys:
                     return self.keys.popleft()

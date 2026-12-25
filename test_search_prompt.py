@@ -14,20 +14,33 @@ from test_dashboard import TerminalHarness
 
 
 class SearchPromptTests(unittest.TestCase):
-    def window(self, *, height=24, width=96, value=b'needle'):
+    def window(self, keys='needle\n', *, height=24, width=96):
         window = mock.Mock()
         window.getmaxyx.return_value = height, width
-        window.getstr.return_value = value
+        window.get_wch.side_effect = [curses.error('no input') if key is None else key for key in keys]
         return window
 
+    def ask(self, keys, **options):
+        with mock.patch.object(curses, 'curs_set'):
+            return dashboard.prompt_search(self.window(keys, **options))
+
     def test_prompt_waits_for_enter_and_retains_normal_empty_search(self):
-        for value, expected in ((b'  needle  ', 'needle'), (b'', '')):
-            with self.subTest(value=value), mock.patch.object(curses, 'curs_set'), \
-                 mock.patch.object(curses, 'echo'), mock.patch.object(curses, 'noecho'):
-                window = self.window(value=value)
+        for keys, expected in (('  needle  \n', 'needle'), ('\n', ''), ('\r', ''), ('模型 é\n', '模型 é')):
+            with self.subTest(keys=keys), mock.patch.object(curses, 'curs_set'):
+                window = self.window(keys)
                 self.assertEqual(dashboard.prompt_search(window), expected)
                 window.timeout.assert_called_once_with(-1)
-                window.getstr.assert_called_once_with(22, 10, 84)
+
+    def test_escape_cancels_but_mouse_and_arrow_sequences_do_not(self):
+        self.assertIsNone(self.ask(['a', '\x1b', None]))
+        mouse = [*'ne', '\x1b', *'[<65;10;5M', None, *'edle', '\n']
+        self.assertEqual(self.ask(mouse), 'needle')
+        self.assertEqual(self.ask(['a', curses.KEY_LEFT, 'b', '\n']), 'ab')
+
+    def test_editing_keys_and_a_full_line_stay_inside_the_prompt(self):
+        self.assertEqual(self.ask(['a', 'b', '\x7f', curses.KEY_BACKSPACE, '\b', 'c', '\n']), 'c')
+        self.assertEqual(self.ask([*'wrong', '\x15', *'right', '\n']), 'right')
+        self.assertEqual(self.ask(['型'] * 9 + ['\n'], width=22), '型' * 5)
 
     def test_too_small_window_cancels_without_drawing_or_clearing_search(self):
         for height, width in ((0, 0), (1, 180), (24, 1), (24, 12)):
@@ -35,28 +48,25 @@ class SearchPromptTests(unittest.TestCase):
                 window = self.window(height=height, width=width)
                 self.assertIsNone(dashboard.prompt_search(window))
                 window.addnstr.assert_not_called()
-                window.getstr.assert_not_called()
+                window.get_wch.assert_not_called()
 
-    def test_resize_errors_cancel_and_restore_terminal_modes(self):
-        for failure in ('addnstr', 'move', 'refresh', 'getstr'):
-            with self.subTest(failure=failure), mock.patch.object(curses, 'curs_set') as cursor, \
-                 mock.patch.object(curses, 'echo'), mock.patch.object(curses, 'noecho') as noecho:
+    def test_resize_errors_cancel_and_hide_the_cursor_again(self):
+        for failure in ('addnstr', 'move', 'refresh', 'get_wch'):
+            with self.subTest(failure=failure), mock.patch.object(curses, 'curs_set') as cursor:
                 window = self.window()
                 getattr(window, failure).side_effect = curses.error('owned resize')
                 self.assertIsNone(dashboard.prompt_search(window))
-                noecho.assert_called_once_with()
                 self.assertEqual(cursor.call_args, mock.call(0))
 
-    def test_partial_input_returned_by_resize_keeps_the_previous_search(self):
-        with mock.patch.object(curses, 'curs_set'), mock.patch.object(curses, 'echo'), \
-             mock.patch.object(curses, 'noecho'):
-            window = self.window(value=b'nee')
+    def test_partial_input_at_a_resize_keeps_the_previous_search(self):
+        self.assertIsNone(self.ask(['n', curses.KEY_RESIZE]))
+        with mock.patch.object(curses, 'curs_set'):
+            window = self.window('nee')
             window.getmaxyx.side_effect = ((24, 96), (1, 10))
             self.assertIsNone(dashboard.prompt_search(window))
 
     def test_terminal_without_cursor_visibility_control_still_accepts_search(self):
-        with mock.patch.object(curses, 'curs_set', side_effect=curses.error('unsupported')), \
-             mock.patch.object(curses, 'echo'), mock.patch.object(curses, 'noecho'):
+        with mock.patch.object(curses, 'curs_set', side_effect=curses.error('unsupported')):
             self.assertEqual(dashboard.prompt_search(self.window()), 'needle')
 
     def test_cancelled_prompt_retains_the_query_in_the_real_controller(self):

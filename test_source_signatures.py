@@ -43,9 +43,11 @@ class SourceSignatureTests(unittest.TestCase):
         with closing(self.connection.execute(SQL, ('a',))) as cursor:
             return cursor.fetchall()
 
-    def legacy(self):
+    def legacy(self, *, positive_zero=False):
         digest = hashlib.sha256()
         for row in self.native():
+            if positive_zero:
+                row = tuple(0.0 if type(value) is float and value == 0 else value for value in row)
             digest.update(json.dumps(row).encode())
             digest.update(b'\n')
         return digest.hexdigest()
@@ -166,7 +168,8 @@ class SourceSignatureTests(unittest.TestCase):
                         self.assertIs(type(found[-2]), type(native[-2]))
                 else:
                     self.assertIsNone(rows)
-                self.assertEqual(self.store._source_membership_signature('a'), self.legacy())
+                # SQLite 3.55 formats -0.0 as 0.0. Both sort and compare alike.
+                self.assertIn(self.store._source_membership_signature('a'), {self.legacy(), self.legacy(positive_zero=True)})
 
     def test_packet_preserves_unicode_nul_ids_nulls_large_integers_and_native_order(self):
         for index, identity in enumerate(('日本語\x00z', '日本語\x00a', '09 ? "\\')):

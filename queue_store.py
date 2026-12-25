@@ -1420,6 +1420,21 @@ class QueueRows(Sequence):
         physical, combined = self.store.counts()
         return physical.get(self.source_id, (0, 0, 0, 0))[2] if self.source_id else combined[self.view][1]
 
+    def unread_targets(self, identities=None):
+        """Every unread row behind this view, duplicates included, as
+        (source, item, story) receipts. Compact columns only, no bodies."""
+        query = self.query_plan
+        sql, arguments = query.base + ' SELECT source_id, item_id, queue_story FROM eligible WHERE read = 0', query.arguments
+        if identities is not None:
+            sql += (' AND group_key IN (SELECT group_key FROM eligible WHERE ident IN '
+                    '(SELECT value FROM json_each(?)))')
+            arguments += (json.dumps(list(identities)),)
+        cursor = self.store.connection.execute(sql, arguments)
+        try:
+            return tuple(cursor)
+        finally:
+            cursor.close()
+
     @property
     def order_token(self):
         self.store.sync()

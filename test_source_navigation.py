@@ -197,7 +197,7 @@ class TopicInputTests(unittest.TestCase):
         self.assertIn('Local media', first)
         self.assertNotIn('Private fixture inbox', first)
 
-    def test_public_catalog_includes_reddit_and_paused_topics_with_visible_controls(self):
+    def test_public_catalog_lists_the_closed_reddit_feed_under_paused_with_visible_controls(self):
         for width in (96, 180):
             with self.subTest(width=width):
                 result = self.exercise(lambda sidebar: select_view(sidebar, 'topic:daily brief') + 'q', width=width, height=24, catalog=True)
@@ -208,7 +208,7 @@ class TopicInputTests(unittest.TestCase):
                 self.assertIn('Enter Feed', text)
                 self.assertIn('q Quit', text)
                 self.assertEqual(frame['expanded'], [])
-                self.assertIn('> Reddit', text)
+                self.assertNotIn('> Reddit', text)
                 self.assertIn('> Paused feeds', text)
                 self.assertNotIn('r/accelerate', text)  # Its child is collapsed.
                 self.assertIn('ALL DATES', ''.join(char for char, _ in frame['cells'][0]))

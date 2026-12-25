@@ -77,11 +77,13 @@ class SourceGroupTests(unittest.TestCase):
         self.assertEqual(source_groups.topics(sources), [('topic:daily brief', 'Daily brief', ('a', 'b')),
                          ('topic:business & finance', 'Business & finance', ('c',))])
 
-    def test_public_groups_use_approved_order_with_reddit_and_paused_collections(self):
+    def test_public_groups_use_approved_order_with_closed_reddit_feed_paused(self):
         sources = dashboard.load_sources(Path(dashboard.__file__).with_name('dashboard.toml'))
         self.assertEqual([label for _, label, _ in source_groups.topics(sources)],
-                         [label for label in source_groups.DEFAULT_TOPICS if label != 'Other feeds'])
-        self.assertEqual(next(row['group'] for row in sources if row['id'] == 'accelerate'), 'Reddit')
+                         [label for label in source_groups.DEFAULT_TOPICS if label not in {'Other feeds', 'Reddit'}])
+        reddit = next(row for row in sources if row['id'] == 'accelerate')
+        self.assertEqual(reddit['group'], 'Reddit')  # Setting paused = false restores its own collection.
+        self.assertTrue(source_groups.paused(reddit))
         members = [identity for _, _, identities in source_groups.topics(sources) for identity in identities]
         self.assertEqual(len(members), len(set(members)))
         self.assertEqual(set(members), {source['id'] for source in sources if source['group']})

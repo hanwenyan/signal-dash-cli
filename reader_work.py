@@ -11,6 +11,7 @@ import sqlite3
 import textwrap
 import threading
 import time
+import cell_text
 import read_priority
 
 from item_store import BodyReference, BodyStore, BodyUnavailable, body_digest, item_body
@@ -218,7 +219,8 @@ def wrap_body(text, width, check):
     wrapper, lines = _Wrapper(width, check), []
     for paragraph in text.splitlines():
         check()
-        lines.extend((line, 0) for line in (wrapper.wrap(paragraph) or ['']))
+        wrapped = cell_text.wrap(paragraph, width, check=check) if cell_text.is_wide(paragraph) else wrapper.wrap(paragraph)
+        lines.extend((line, 0) for line in (wrapped or ['']))
         lines.append(('', 0))
     check()
     return tuple(lines)

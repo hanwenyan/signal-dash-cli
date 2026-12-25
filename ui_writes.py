@@ -124,6 +124,7 @@ class Writes:
     def targets(command):
         if isinstance(command,flag_writes.FlagWrite):return frozenset((target.source_id,target.item_id) for target in command.targets)
         if isinstance(command,cache_jobs.Undo):return frozenset(command.targets)
+        if isinstance(command,cache_jobs.ReadAll):return frozenset(target[:2] for target in command.targets)
         return frozenset()
 
     def submit(self,command,*,user=True,defer=False):
@@ -133,7 +134,7 @@ class Writes:
         input until poll admits the same packet. Conflicts remain rejections;
         never recalculate a toggle against a later row or replay a disk failure.
         """
-        if defer and (not user or not isinstance(command,(flag_writes.FlagWrite,cache_jobs.Author,cache_jobs.Undo))):
+        if defer and (not user or not isinstance(command,(flag_writes.FlagWrite,cache_jobs.Author,cache_jobs.Undo,cache_jobs.ReadAll))):
             raise ValueError('only frozen user actions may wait for admission')
         if self.fatal or self.writer.closed:return False
         if defer and self._deferred is not None:return self._deferred==command
@@ -204,6 +205,8 @@ class Writes:
                     elif command.flag=='read':message='Marked read.' if command.value else 'Marked unread.'
                     elif command.flag=='saved':message='Saved.' if command.value else 'Removed from saved.'
                     else:message='Hidden · z Undo hide' if command.value else 'Hide undone.'
+                elif effect.kind=='read-all':message='Marked all read · z Undo' if effect.count else 'Everything here was already read.'
+                elif effect.kind=='undo' and command.flag=='read':message='Mark all read undone.' if effect.count else 'Nothing left to restore.'
                 elif effect.kind=='undo':message='Hide undone. Existing filters still apply.' if effect.count else 'Nothing left to restore from that hide.'
                 elif effect.kind=='author':message=('Muted' if command.muted else 'Unmuted')+f' u/{command.author}. Saved posts stay visible.'
                 elif effect.kind=='refresh':message='Source refreshed.' if accepted else 'Source unchanged; cached items retained.'

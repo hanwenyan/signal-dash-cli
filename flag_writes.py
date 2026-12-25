@@ -83,6 +83,25 @@ def freeze(source_id, item, flag, value, item_id):
     return FlagWrite(flag,value,tuple(targets))
 
 
+def mark_all_read(connection, targets):
+    """Mark frozen (source, item, story) receipts read in one transaction.
+
+    Returns the rows actually changed, for Undo. A release note that was
+    revised after the user saw the list has a new story receipt; it stays
+    unread, like every row that arrived later.
+    """
+    changed=[]
+    with connection:
+        for source_id,item_id,story in targets:
+            cursor=connection.execute('UPDATE items SET read=1 WHERE source_id=? AND item_id=? AND read=0 '
+                                      'AND queue_story IS ?',(source_id,item_id,story))
+            try:
+                if cursor.rowcount:changed.append((source_id,item_id))
+            finally:
+                cursor.close()
+    return tuple(changed)
+
+
 def apply(connection, command):
     """Apply on the owner. False rejects missing targets or stale reads atomically.
 

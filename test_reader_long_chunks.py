@@ -95,7 +95,7 @@ class ReaderLongChunkTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
 
     def test_paragraph_gaps_and_empty_paragraphs_are_unchanged(self):
-        value = 'A' * 20000 + '\n\n日本語 ' + 'B' * 500 + '\n'
+        value = 'A' * 20000 + '\n\nnarrow é ' + 'B' * 500 + '\n'
         expected = []
         for paragraph in value.splitlines():
             expected.extend((line, 0) for line in (textwrap.wrap(paragraph, 61) or ['']))
