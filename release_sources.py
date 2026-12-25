@@ -22,7 +22,7 @@ RELEASE_URLS = {
     "gemini-api": "https://aistudio.google.com/docs/changelog.md",
     "grok-api": "https://docs.x.ai/developers/release-notes",
     "zai-api": "https://docs.z.ai/release-notes/new-released.md",
-    "mistral-api": "https://docs.mistral.ai/resources/changelogs.md",
+    "mistral-api": "https://docs.mistral.ai/resources/release-notes",
     "deepseek-api": "https://api-docs.deepseek.com/updates",
     "claude-api": "https://platform.claude.com/docs/en/release-notes/feed.xml",
     "cohere-api": "https://docs.cohere.com/v2/changelog.rss",
@@ -47,6 +47,9 @@ _MONTH = re.compile(r"^([A-Za-z]+)(?:\s+(\d{4}))?$")
 _ANCHOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _HIDDEN = {"script", "style", "nav", "aside", "footer", "button", "svg", "noscript"}
+# Mistral's old changelog ended here. Its notes are already cached under other
+# identities, so older cards would only repeat them as new unread items.
+_MISTRAL_CHANGELOG_END = "2026-10-29"
 _CLAUDE_PAGE = "https://platform.claude.com/docs/en/release-notes/overview"
 
 
@@ -96,6 +99,8 @@ class _Page(HTMLParser):
             or (self.provider == "grok-api" and tag == "main" and attributes.get("data-prose-wrapper") == "true")
             or (self.provider == "deepseek-api" and tag == "div" and "theme-doc-markdown" in attributes.get("class", "").split())
             or (self.provider in {"claude-api", "cohere-api"} and tag == "article")
+            or (self.provider == "mistral-api" and tag == "main")
+            or (self.provider == "xai-news" and tag == "body")
             or (self.provider == "claude-product" and tag == "div" and attributes.get("data-hc-section") == "body")
         )
         node = None
@@ -216,7 +221,8 @@ def _gemini(root: _Node) -> list[dict[str, str]]:
 
 def _gemini_markdown(text: str) -> list[dict[str, str]]:
     """Use the official dated export, preserving its supplied section IDs."""
-    heading = re.compile(r'## (.+?)\s+\{% id="([A-Za-z0-9_-]{1,80})" %\}')
+    # Written as {% id="12-18-2026" %} until December 2026, then {#12-18-2026}.
+    heading = re.compile(r'## (.+?)\s+\{(?:% id="(?=[^"]+" %\})|#(?=[^"}]+\}))([A-Za-z0-9_-]{1,80})(?:" %)?\}')
     items = []
     dates = set()
     page_seen = False
@@ -383,8 +389,9 @@ class _UpdateHeader(HTMLParser):
 def _zai_markdown(text: str) -> list[dict[str, str]]:
     """Validate the complete Models collection in the advertised text export.
 
-    Only top-level Update wrappers supply dates/titles. Wrapper-looking text
-    inside fenced examples is literal; headings, footer, and documentation
+    Dates/titles come from top-level Update wrappers or, since October 2026,
+    from a bold date line followed by a title line. Look-alike text inside
+    fenced examples is literal; headings, footer, and documentation
     instructions outside a card must never become another card's body.
     """
     if len(text) > 1024 * 1024:
@@ -394,10 +401,25 @@ def _zai_markdown(text: str) -> list[dict[str, str]]:
     active: tuple[str, str, str] | None = None
     blocks: list[str] = []
     fence = ""
+    day = ""  # Open "**2026-08-26**" entry; its first text line is the title.
 
     def plain(value: str) -> str:
         return "".join(char for char in value if char in "\n\t"
                        or ord(char) >= 32 and not 127 <= ord(char) <= 159)
+
+    def finish_day() -> None:
+        nonlocal active, day
+        if not day:
+            return
+        if active is None:
+            raise ValueError("Z.ai update lacks a readable title")
+        anchor, title, date = active
+        if any(item["id"] == "zai-api:" + anchor for item in result):
+            anchor += "-" + re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:80]
+        result.append(_item("zai-api", _Node("h2", {"id": anchor}), title, date, blocks))
+        if len(result) > 200:
+            raise ValueError("Z.ai changelog exceeds supported update count")
+        active, day = None, ""
 
     for line in text.splitlines():
         if fence:
@@ -411,7 +433,19 @@ def _zai_markdown(text: str) -> list[dict[str, str]]:
             if active is not None:
                 blocks.append(plain(line))
             continue
-        if re.match(r"^<Update(?:\s|>)", line):
+        if in_models and (match := re.fullmatch(r"\*\*(\d{4}-\d{2}-\d{2})\*\*\s*", line)) and (day or active is None):
+            finish_day()
+            day, blocks = match[1], []
+            datetime.fromisoformat(day)
+        elif day and re.match(r"#{1,2} ", line):
+            finish_day()
+            in_models = False
+        elif day and active is None:
+            if title := _clean(plain(line)):
+                if len(title) > 2000 or re.match(r"[*+-] |#|<", title):
+                    raise ValueError("Z.ai update lacks a readable title")
+                active = (day, title, day)
+        elif re.match(r"^<Update(?:\s|>)", line):
             if not in_models or active is not None or len(line) > 4096 or not line.endswith(">"):
                 raise ValueError("Z.ai changelog has an incomplete or misplaced update")
             header = _UpdateHeader()
@@ -446,8 +480,43 @@ def _zai_markdown(text: str) -> list[dict[str, str]]:
             models_seen = in_models = True
         elif line.startswith("# ") or line.startswith("## "):
             in_models = False
+    if not fence:
+        finish_day()
     if active is not None or fence or not models_seen:
         raise ValueError("Z.ai changelog lacks a complete recognizable Models collection")
+    return result
+
+
+def _openai_changelog(text: str) -> list[str]:
+    """Return the changelog's lines with "# Changelog" as the top heading.
+
+    Since December 2026 the export is an "# Updates" page: undated tips, then
+    the same changelog one heading level deeper. Its links to the publisher's
+    own docs also gained a ".md" suffix. Drop that, so links open the readable
+    page and notes cached before the change keep their content-based identity.
+    """
+    lines = re.sub(r"(\]\(https://developers\.openai\.com/[^\s()?#]*?)\.md(?=[?#)])", r"\1", text).splitlines()
+    if next((line for line in lines if line.startswith("# ")), "").rstrip() != "# Updates":
+        return lines
+    result: list[str] = []
+    fence = ""
+    for line in lines:
+        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif re.match(r"## ", line):
+            if result:
+                break  # A later section of the page is not part of the changelog.
+            if line.rstrip() == "## Changelog":
+                result.append("# Changelog")
+            continue
+        elif result and re.match(r"#{3,} ", line):
+            line = line[1:]
+        if result:
+            result.append(line)
     return result
 
 
@@ -467,6 +536,7 @@ def _openai_markdown(text: str) -> list[dict[str, str]]:
     lines: list[str] = []
     fence = ""
     month_entries = 0
+    source_lines = _openai_changelog(text)
 
     def finish() -> None:
         if not day:
@@ -497,7 +567,7 @@ def _openai_markdown(text: str) -> list[dict[str, str]]:
         if len(result) > MAX_OPENAI_NOTES:
             raise ValueError("OpenAI changelog exceeds supported update count")
 
-    for raw in text.splitlines():
+    for raw in source_lines:
         line = "".join(char for char in raw if char == "\t" or ord(char) >= 32 and not 127 <= ord(char) <= 159).rstrip()
         if fence:
             lines.append(line)
@@ -611,6 +681,43 @@ def _mistral_markdown(text: str) -> list[dict[str, str]]:
     finish()
     if not page_seen or not day:
         raise ValueError("Mistral changelog lacks a complete dated collection")
+    return result
+
+
+def _mistral_cards(root: _Node) -> list[dict[str, str]]:
+    """Dated headline cards; full notes moved to one linked page each."""
+    path = "/resources/release-notes/"
+    result, links = [], set()
+
+    def visit(node: _Node) -> None:
+        children = [child for child in node.children if isinstance(child, _Node)]
+        link = next((child.attrs["href"] for child in children
+                     if child.tag == "a" and child.attrs.get("href", "").startswith(path)), "")
+        if not link:
+            for child in children:
+                visit(child)
+            return
+        slug = link.removeprefix(path)
+        paragraphs = [_clean(part.text()) for part in node.nodes() if part.tag == "p"]
+        dates = [match for text in paragraphs if (match := _DAY.fullmatch(text)) and match[3]]
+        titles = [text for text in paragraphs if text and not _DAY.fullmatch(text) and text != "Learn more"]
+        if not _ANCHOR.fullmatch(slug.replace(".", "-")) or len(dates) != 1 or len(titles) != 1:
+            raise ValueError("Mistral release note card lacks one link, date and title")
+        links.add(link)
+        published = _date(dates[0])
+        if published <= _MISTRAL_CHANGELOG_END:
+            return
+        tags = [_clean(part.text()) for part in node.nodes() if part.tag == "span"]
+        text = "\n\n".join(filter(None, (" · ".join(filter(None, tags)),
+            "The official index provides this headline but no note text. Open original to read it.")))
+        result.append({"id": "mistral-api:" + slug, "title": titles[0][:180], "published": published,
+                       "body": html.escape(text), "url": "https://docs.mistral.ai" + link,
+                       "_kind": "release-note", "_date_basis": "publisher date"})
+
+    visit(root)
+    if links != {node.attrs["href"] for node in root.nodes()
+                 if node.tag == "a" and node.attrs.get("href", "").startswith(path)}:
+        raise ValueError("Mistral release notes have links outside the recognized cards")
     return result
 
 
@@ -937,7 +1044,7 @@ def parse_notes(provider: str, payload: bytes) -> list[dict[str, str]]:
             items = _gemini_markdown(text)
         elif provider == "zai-api":
             items = _zai_markdown(text)
-        elif provider == "mistral-api":
+        elif provider == "mistral-api" and not text.lstrip().startswith("<"):
             items = _mistral_markdown(text)
         elif provider == "claude-api":
             items = _claude_feed(payload)
@@ -954,6 +1061,8 @@ def parse_notes(provider: str, payload: bytes) -> list[dict[str, str]]:
                 raise ValueError("API changelog lacks a complete recognizable article region")
             if provider == "deepseek-api":
                 items = _deepseek(parser.root)
+            elif provider == "mistral-api":
+                items = _mistral_cards(parser.root)
             else:
                 items = _gemini(parser.root) if provider == "gemini-api" else _grok(parser.root, _page_updated(parser.schemas))
         if not items:

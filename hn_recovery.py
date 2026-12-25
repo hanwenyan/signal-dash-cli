@@ -10,9 +10,10 @@ import html
 import json
 import urllib.error
 from urllib.parse import parse_qsl,urlencode,urlsplit
+import feed_versions
 import hn_metadata
 
-VERSION='2'
+VERSION='3'
 MAX_BYTES=8*1024*1024
 WEEK=7*86400
 ENDPOINT='https://hn.algolia.com/api/v1/search_by_date'
@@ -87,7 +88,7 @@ def _article_url(value):
     return value
 
 
-def parse(payload,spec,now):
+def parse(payload,spec,now,base_url=''):
     if len(payload)>MAX_BYTES:
         raise ValueError('HN recovery exceeds 8 MiB; keeping cached content')
     data=json.loads(payload)
@@ -150,6 +151,9 @@ def parse(payload,spec,now):
         if author.strip():
             item['author']=author.strip()
         item.update(hn_metadata.fields(identity, author, points=hit.get('points'), comments=hit.get('num_comments')))
+        # HNRSS uses the discussion address as each entry's ID. Supply the same
+        # one, or a story seen through both paths is stored and listed twice.
+        item.update(feed_versions.publisher_keys(base_url, item['url'], discussion))
         items.append(item)
         seen.add(identity)
         previous=created

@@ -21,6 +21,7 @@ class FeedIdentity(NamedTuple):
     empty_body_repair: bool = False
     variant: str = ''
     conflict: bool = False
+    volatile_body: bool = False
 
 
 class ArticleIdentity(NamedTuple):

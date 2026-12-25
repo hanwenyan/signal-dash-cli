@@ -11,9 +11,10 @@ import re
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from lab_sources import publication_date
+import release_sources
 
 URLS = {'xai-news': 'https://x.ai/news'}
-PARSER_VERSION = 'company-cards/1'
+PARSER_VERSION = 'company-cards/2'
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ITEMS = 500
 _VOID = frozenset({'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'})
@@ -184,11 +185,7 @@ class _Cards(HTMLParser):
         summary = '\n\n'.join(self.summaries)
         if len(summary)>4000:
             raise _invalid('company news excerpt exceeds its text limit')
-        note = ('Official index excerpt; open original for the full article.' if summary else
-                'The official index provides this headline but no article text. Open original to read it.')
-        row = {'title':next(iter(titles)), 'url':self.url, 'published':published,
-               'body':html.escape('\n\n'.join(filter(None,(summary,note)))),
-               '_kind':'feed','_announcement_id':'xai-news:'+self.url.rsplit('/',1)[1]}
+        row = _row(next(iter(titles)),self.url,published,summary)
         previous = self.items.get(self.url)
         if previous is not None and previous!=row:
             raise _invalid('company news cards disagree about an article')
@@ -217,6 +214,52 @@ class _Cards(HTMLParser):
             raise _invalid('company news index has unrecognized or missing cards')
 
 
+def _list_cards(root, check):
+    """Read the late-2026 layout: one article or list item per dated post.
+
+    The page also repeats some posts in a release timeline that shows only a
+    short model name. Those entries have no title of their own, so they count
+    as navigation, but every linked post still needs one complete card.
+    """
+    items, links = {}, set()
+    for index, node in enumerate(root.nodes()):
+        if check and index%64==0:
+            check()
+        if node.tag=='a' and (url := article_url(node.attrs.get('href',''))):
+            links.add(url)
+        if node.tag not in {'article','li'}:
+            continue
+        parts = list(node.nodes())
+        anchors = [part for part in parts if part.tag=='a' and article_url(part.attrs.get('href',''))]
+        days = {publication_date(part.attrs.get('datetime','')) for part in parts if part.tag=='time'}
+        if len(anchors)!=1 or not days:
+            continue
+        titles = [_plain(part.text()) for part in parts if part.tag in {'h2','h3'}]
+        if not titles:  # Archive rows put the title in the link, beside the date.
+            titles = [_plain(child.text()) for child in anchors[0].children if not isinstance(child,str)
+                      and not any(part.tag=='time' for part in child.nodes())]
+        titles = [title for title in titles if title]
+        if not titles:
+            continue
+        if len(titles)!=1 or len(titles[0])>2000 or len(days)!=1 or not min(days):
+            raise _invalid('company news card lacks one readable title and date')
+        url = article_url(anchors[0].attrs['href'])
+        row = _row(titles[0],url,min(days),'')
+        if items.setdefault(url,row)!=row:
+            raise _invalid('company news cards disagree about an article')
+    if not items or links!=items.keys() or len(items)>MAX_ITEMS:
+        raise _invalid('company news index has unrecognized or missing cards')
+    return items
+
+
+def _row(title, url, published, summary):
+    note = ('Official index excerpt; open original for the full article.' if summary else
+            'The official index provides this headline but no article text. Open original to read it.')
+    return {'title':title, 'url':url, 'published':published,
+            'body':html.escape('\n\n'.join(filter(None,(summary,note)))),
+            '_kind':'feed','_announcement_id':'xai-news:'+url.rsplit('/',1)[1]}
+
+
 def parse_news(provider, payload, *, check=None):
     if provider not in URLS:
         raise ValueError('unknown company news provider')
@@ -227,6 +270,17 @@ def parse_news(provider, payload, *, check=None):
     except UnicodeDecodeError:
         raise _invalid('company news index is not valid UTF-8') from None
     if check: check()
+    if 'group/card' not in text and '<article' in text:
+        page = release_sources._Page(provider)
+        try:
+            page.feed(text)
+            page.close()
+        except ValueError as error:
+            raise _invalid(str(error)) from None
+        if page.root is None or not page.root_closed:
+            raise _invalid('company news index has incomplete markup')
+        items = _list_cards(page.root,check)
+        return sorted(items.values(),key=lambda row:row['published'],reverse=True)
     parser = _Cards(check)
     # Feed once: chunking a large image attribute/comment repeatedly reparses
     # HTMLParser's partial token. Event checkpoints cancel long tag streams.

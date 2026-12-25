@@ -6,6 +6,13 @@ import json
 FIELDS = ('title', 'url', 'published', 'author', 'categories', '_feed_image_key')
 
 
+def publisher_keys(base_url, url, identity):
+    """Fixed-size identity evidence, not a URL, fetch authority or grouping key."""
+    page = url.split('#', 1)[0]
+    return {'_feed_id_key': hashlib.sha256((page + '\0' + identity).encode()).hexdigest(),
+            '_feed_origin_key': hashlib.sha256((base_url + '\0' + page + '\0' + identity).encode()).hexdigest()}
+
+
 def evidence(item):
     return (*(item.get(field, '') for field in FIELDS), item.get('body', ''))
 

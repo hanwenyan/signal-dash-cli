@@ -305,11 +305,9 @@ def parse_feed(payload: bytes, *, check=None, base_url='') -> list[dict[str, str
             identity = _text(entry, ATOM + 'id' if entry.tag == ATOM + 'entry' else 'guid')
             if identity:
                 page = item['url'].split('#', 1)[0]
-                key = hashlib.sha256((base_url + '\0' + page + '\0' + identity).encode()).hexdigest()
                 # Fixed-size identity evidence survives narrow feed windows.
-                # It is not a URL, fetch authority or automatic grouping key.
-                item['_feed_id_key'] = hashlib.sha256((page + '\0' + identity).encode()).hexdigest()
-                item['_feed_origin_key'] = key
+                item.update(feed_versions.publisher_keys(base_url, item['url'], identity))
+                key = item['_feed_origin_key']
                 publisher = item['_feed_id_key']
                 first = first_records.setdefault(publisher, item)
                 if feed_versions.evidence(first) != feed_versions.evidence(item):

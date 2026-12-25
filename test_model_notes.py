@@ -86,7 +86,7 @@ class ModelNoteTests(unittest.TestCase):
             self.assertIn(marker, text)
             for other in {'FIRST_OWN_END', 'SECOND_OWN_END', 'OLD_OWN_END'} - {marker}:
                 self.assertNotIn(other, text)
-            self.assertEqual(row['url'], 'https://docs.mistral.ai/resources/changelogs')
+            self.assertEqual(row['url'], 'https://docs.mistral.ai/resources/release-notes')
             self.assertEqual(row['_date_basis'], 'publisher date')
         self.assertIn('SAME_DAY_OWN_END', dashboard.html_to_text(rows[0]['body']))
         self.assertIn('NESTED_OWN_END', dashboard.html_to_text(rows[0]['body']))

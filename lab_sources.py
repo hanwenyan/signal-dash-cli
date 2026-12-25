@@ -25,6 +25,7 @@ LAB_URLS = {
 _MAX_RECORDS = 200
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SLUG = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}"
+_HEADLINE_ONLY = "The official index provides this headline but no article text. Open original to read it."
 
 
 def _invalid(message: str) -> ValueError:
@@ -127,8 +128,7 @@ def _item(provider: str, identity: object, title: object, date: object,
     if not title or not published or not url:
         raise _invalid("lab publication has an invalid title, date, or link")
     summary = _plain(summary)
-    note = ("Official index excerpt; open original for the full article." if summary
-            else "The official index provides this headline but no article text. Open original to read it.")
+    note = "Official index excerpt; open original for the full article." if summary else _HEADLINE_ONLY
     item = {"title": title, "url": url, "published": published,
             "body": html.escape("\n\n".join(filter(None, (summary, note)))),
             "_kind": "feed", "_announcement_id": provider + ":" + identity}
@@ -140,8 +140,14 @@ def _item(provider: str, identity: object, title: object, date: object,
 
 def _store(items: dict[str, dict[str, str]], item: dict[str, str]) -> None:
     identity = item["_announcement_id"]
-    if identity in items and items[identity] != item:
-        raise _invalid("conflicting lab publication identities")
+    previous = items.get(identity)
+    if previous is not None and previous != item:
+        # Cohere lists one post twice, with its excerpt in only one of the lists.
+        if ({**previous, "body": ""} != {**item, "body": ""}
+                or _HEADLINE_ONLY not in (previous["body"], item["body"])):
+            raise _invalid("conflicting lab publication identities")
+        if item["body"] == _HEADLINE_ONLY:
+            item = previous
     if any(row["url"] == item["url"] and key != identity for key, row in items.items()):
         raise _invalid("conflicting lab publication links")
     items[identity] = item
@@ -291,7 +297,9 @@ class _MiniMaxResearch(HTMLParser):
     """Read complete SSR publication cards, not model navigation or Flight data.
 
     Each card owns its heading, before-heading category/date spans and article
-    excerpt. No CSS utility names or individual model names are matched.
+    excerpt. Since late 2026 the article wraps the whole card instead: heading,
+    then a footer with the date, and no excerpt.
+    No CSS utility names or individual model names are matched.
     """
     VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
     HIDDEN = {"script", "style", "header", "nav", "footer", "aside", "svg", "noscript", "button"}
@@ -309,7 +317,11 @@ class _MiniMaxResearch(HTMLParser):
             return
         if len(self.stack) >= 128:
             raise _invalid("MiniMax research HTML exceeds supported nesting")
-        hidden = tag in self.HIDDEN or bool(self.stack and self.stack[-1].hidden)
+        # A footer inside a card holds its date; elsewhere it is page navigation.
+        hidden = (tag in self.HIDDEN and not (tag == "footer" and self.card is not None)
+                  or bool(self.stack and self.stack[-1].hidden))
+        if tag == "h1":  # The page heading can sit in the page's own header.
+            hidden = any(frame.tag in self.HIDDEN - {"header"} for frame in self.stack)
         capture = ""
         if not hidden:
             if tag == "a" and self.research_heading:
@@ -317,15 +329,16 @@ class _MiniMaxResearch(HTMLParser):
                     raise _invalid("nested MiniMax publication links")
                 self.card = {"href": dict(attrs).get("href"), "depth": len(self.stack), "tags": [], "dates": []}
             if self.card is not None:
-                if tag == "h3":
+                if tag in {"h2", "h3"}:
                     if "title_seen" in self.card:
                         raise _invalid("multiple MiniMax publication headings")
                     self.card["title_seen"], capture = True, "title"
+                    self.card["wrapped"] = any(frame.tag == "article" for frame in self.stack)
                 elif tag == "article":
                     if "summary_seen" in self.card:
                         raise _invalid("multiple MiniMax publication excerpts")
                     self.card["summary_seen"], capture = True, "summary"
-                elif tag == "span" and "title_seen" not in self.card:
+                elif tag == "time" or tag == "span" and "title_seen" not in self.card:
                     capture = "meta"
             elif tag == "h1":
                 capture = "heading"
@@ -374,7 +387,7 @@ class _MiniMaxResearch(HTMLParser):
                 # through publisher URL moves; never fabricate that guarantee.
                 identity = hashlib.sha256(url.encode()).hexdigest()
                 _store(self.items, _item("minimax-research", identity, card["title"], card["dates"][0],
-                                        url, card["summary"], card["tags"]))
+                                        url, "" if card["wrapped"] else card["summary"], card["tags"]))
 
 
 def parse_minimax_research(payload: bytes, limit: int) -> list[dict[str, str]]:

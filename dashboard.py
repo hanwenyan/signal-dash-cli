@@ -1351,7 +1351,7 @@ def refresh_source(source: dict[str, str], state: dict[str, str] | None = None, 
                 if isinstance(fallback_error, urllib.error.HTTPError) and fallback_error.code != 304:
                     raise
                 raise ValueError('unexpected HTTP 304 on HN recovery; keeping cached content') from None
-            items = enrich_feed_items(hn_recovery.parse(payload, spec, now), source['url'])
+            items = enrich_feed_items(hn_recovery.parse(payload, spec, now, source['url']), source['url'])
             for item in items:
                 item['source'] = source['title']
             return items

@@ -15,6 +15,7 @@ import sqlite3
 import cache_projection
 from cache_snapshot import FeedIdentity
 import feed_versions
+import hn_metadata
 import queue_store
 import story_keys
 
@@ -79,7 +80,8 @@ def valid_packet(value):
             and all(valid(field) for field in (value.publisher,value.origin,value.body_digest))
             and isinstance(value.page,str) and len(value.page)<=8192
             and (value.published is None or isinstance(value.published,str) and len(value.published)<=128)
-            and type(value.empty_body_repair) is bool and valid(value.variant) and type(value.conflict) is bool)
+            and type(value.empty_body_repair) is bool and valid(value.variant) and type(value.conflict) is bool
+            and type(value.volatile_body) is bool)
 
 
 def native_id(source_id, publisher):
@@ -209,7 +211,11 @@ def prepare(source_id, item, summary, identity):
     return FeedIdentity(identity(source_id,original),key,origin,page,metadata['_body_digest'],
                         published if isinstance(published,str) and len(published)<=128 else None,
                         item.get('_feed_empty_body_repair')=='1', metadata['_feed_content_key'],
-                        valid(item.get('_feed_variant_key')))
+                        valid(item.get('_feed_variant_key')),
+                        # HN bodies embed live point counts, so an earlier copy
+                        # of a story never has the same body. Its address and
+                        # exact submission time still identify it.
+                        bool(item.get(hn_metadata.FIELD)))
 
 
 def _lookup(connection, prepared, batch):
@@ -325,7 +331,7 @@ def resolve(connection, prepared):
                 else:
                     matches={candidate.publisher for candidate in by_legacy[feed.legacy].values()
                              if valid(metadata.get('_body_digest')) and
-                             (candidate.body_digest==metadata['_body_digest'] or
+                             (candidate.body_digest==metadata['_body_digest'] or candidate.volatile_body or
                               candidate.empty_body_repair and candidate.published and metadata['_body_digest']==_EMPTY_BODY)
                              and candidate.published is not None and candidate.published==metadata.get('published','')}
                 if matches=={feed.publisher}:
