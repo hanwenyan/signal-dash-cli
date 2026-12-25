@@ -17,6 +17,7 @@ import time
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import item_content
 import dashboard
 from benchmarks import refresh_contention
 
@@ -51,8 +52,8 @@ def probe(repetitions=3, *, pressure=False, capture=False):
             for strategy in ('full-text', 'media-only'):
                 with contextlib.ExitStack() as stack:
                     if strategy == 'full-text':
-                        stack.enter_context(mock.patch.object(dashboard, 'html_images', lambda value: dashboard.html_details(value)[1]))
-                        stack.enter_context(mock.patch.object(dashboard, 'html_links', lambda value: dashboard.html_details(value)[2]))
+                        stack.enter_context(mock.patch.object(item_content, 'html_images', lambda value: dashboard.html_details(value)[1]))
+                        stack.enter_context(mock.patch.object(item_content, 'html_links', lambda value: dashboard.html_details(value)[2]))
                     for kind in ('ordinary', 'text-heavy', 'markup-heavy'):
                         payload = refresh_contention.rss_pressure_payload(fixture_items(kind))
                         samples = []

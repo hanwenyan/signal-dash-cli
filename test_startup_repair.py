@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest import mock
 
+import item_cache
 from cache_lease import CacheBusy, CacheLease
 import cache_jobs
 import dashboard
@@ -178,6 +179,7 @@ class StartupRepairTests(unittest.TestCase):
         schedule.submit_due.return_value = 0
         try:
             with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(item_cache, 'ensure_item_summaries', repair))
                 for name, value in (('ensure_item_summaries', repair), ('BackgroundWorker', worker),
                                     ('RefreshSchedule', lambda *a, **kw: schedule), ('clear_terminal_graphics', lambda: None),
                                     ('InlineImage', mock.Mock), ('fetch_url', mock.Mock(side_effect=AssertionError('network forbidden'))),
@@ -259,6 +261,7 @@ class StartupRepairTests(unittest.TestCase):
         try:
             with mock.patch.object(dashboard, 'open_cache', return_value=connection), \
                  mock.patch.object(dashboard, 'ensure_item_summaries', repair), \
+                 mock.patch.object(item_cache, 'ensure_item_summaries', repair), \
                  mock.patch.object(dashboard.curses, 'wrapper', inspect), \
                  mock.patch.object(ui_writes, 'Writes', side_effect=AssertionError('writer for private memory cache')):
                 dashboard.run_cached_ui([dict(SOURCE)], self.path)
@@ -339,7 +342,7 @@ class StartupRepairTerminalTests(unittest.TestCase):
                 outdated(connection)
                 before = connection.execute('SELECT * FROM items ORDER BY item_id').fetchall()
             bootstrap = (
-                'import dashboard,threading,time,json,ui_writes\n'
+                'import dashboard,item_cache,threading,time,json,ui_writes\n'
                 'writers=[]\n'
                 'native=ui_writes.Writes\n'
                 'def writer(*args,**kwargs):\n'
@@ -349,7 +352,7 @@ class StartupRepairTerminalTests(unittest.TestCase):
                 '    while time.monotonic()<deadline:\n        check()\n        time.sleep(.002)\n'
                 '    raise RuntimeError("owned terminal repair was not cancelled")\n'
                 'ui_writes.Writes=writer\n'
-                'dashboard.ensure_item_summaries=repair\n'
+                'dashboard.ensure_item_summaries=item_cache.ensure_item_summaries=repair\n'
                 'dashboard.RefreshSchedule.submit_due=lambda *args:0\n'
                 'dashboard.main()\n'
                 'print("REPAIR_TERMINAL_EXIT="+json.dumps([not value.writer.thread.is_alive() and '

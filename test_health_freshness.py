@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest import mock
 
+import item_content
 import dashboard
 from test_dashboard import GridWindow, TerminalHarness
 
@@ -121,7 +122,7 @@ class FreshnessMetadataTests(unittest.TestCase):
             def __iter__(self):
                 raise AssertionError('Latest fetch metadata must not scan the archive')
         current = source(86400, _items=MetadataRows([{'body': 'DO NOT LOAD'}]))
-        with mock.patch.object(dashboard, 'item_body', side_effect=AssertionError('Loaded body')), \
+        with mock.patch.object(item_content, 'item_body', side_effect=AssertionError('Loaded body')), \
              mock.patch.object(dashboard, 'fetch_url', side_effect=AssertionError('Network access')):
             row = dashboard.source_health_item(current, NOW)
         self.assertEqual(row['_health_age'], '1d')

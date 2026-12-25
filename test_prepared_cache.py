@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 import weakref
 
+import item_cache
 import dashboard
 from cache_snapshot import PreparedItems
 from item_store import BodyStore, item_body
@@ -106,7 +107,7 @@ class PreparedCacheTests(unittest.TestCase):
             if item['title']=='broken':
                 raise ValueError('controlled preparation failure')
             return original(item)
-        with mock.patch.object(dashboard,'item_summary',side_effect=summarize),self.assertRaisesRegex(ValueError,'controlled preparation'):
+        with mock.patch.object(item_cache,'item_summary',side_effect=summarize),self.assertRaisesRegex(ValueError,'controlled preparation'):
             dashboard.cache_items(self.connection,'feed',[post('new'),post('broken')])
         self.assertEqual((self.connection.execute('SELECT * FROM items').fetchall(),self.connection.execute('SELECT * FROM source_state').fetchall()),before)
 
@@ -141,7 +142,7 @@ class PreparedCacheTests(unittest.TestCase):
     def test_unchanged_and_304_worker_results_do_not_prepare_rows(self):
         for update in (dashboard.SourceRefresh(None,feed_digest='complete'),dashboard.SourceRefresh(None,etag='"tag"')):
             with mock.patch.object(dashboard,'refresh_source',return_value=update), \
-                    mock.patch.object(dashboard,'prepare_cache_items',side_effect=AssertionError('unchanged preparation')):
+                    mock.patch.object(item_cache,'prepare_cache_items',side_effect=AssertionError('unchanged preparation')):
                 self.assertIs(dashboard.refresh_prepared_source(SOURCE),update)
 
     def test_actual_worker_prepares_off_main_thread_without_sql_and_releases_consumed_snapshot(self):
@@ -153,7 +154,7 @@ class PreparedCacheTests(unittest.TestCase):
         worker = dashboard.BackgroundWorker()
         try:
             with mock.patch.object(dashboard,'refresh_source',return_value=dashboard.SourceRefresh([post('one')])), \
-                    mock.patch.object(dashboard,'item_summary',side_effect=summarize), \
+                    mock.patch.object(item_cache,'item_summary',side_effect=summarize), \
                     mock.patch.object(dashboard.sqlite3,'connect',side_effect=AssertionError('SQL on worker')):
                 self.assertTrue(worker.submit(('refresh','feed'),dashboard.refresh_prepared_source,SOURCE))
                 results = []
@@ -184,7 +185,7 @@ class PreparedCacheTests(unittest.TestCase):
             self.assertIsInstance(items,PreparedItems)
             return original_cache(connection,identity,items,*args,**kwargs)
         with mock.patch.object(dashboard,'refresh_source',return_value=dashboard.SourceRefresh([post('new')])), \
-                mock.patch.object(dashboard,'cache_items',side_effect=commit), \
+                mock.patch.object(item_cache,'cache_items',side_effect=commit), \
                 mock.patch.object(dashboard.time,'time',return_value=time.time()+1000):
             report = dashboard.refresh_once(self.connection,[source],timeout_seconds=3)
         self.assertEqual(report['updated'],1)
@@ -197,7 +198,7 @@ class PreparedCacheTests(unittest.TestCase):
         dashboard.set_item_flag(self.connection,'feed',dashboard.cached_items(self.connection,'feed')[0],'saved',True)
         before = self.connection.execute('SELECT * FROM items').fetchall()
         with mock.patch.object(dashboard,'refresh_source',return_value=dashboard.SourceRefresh([post('new')])), \
-                mock.patch.object(dashboard,'item_summary',side_effect=ValueError('controlled worker preparation failure')), \
+                mock.patch.object(item_cache,'item_summary',side_effect=ValueError('controlled worker preparation failure')), \
                 mock.patch.object(dashboard.time,'time',return_value=time.time()+1000):
             report = dashboard.refresh_once(self.connection,[source],timeout_seconds=3)
         self.assertEqual(report['failed'],1)
@@ -217,7 +218,7 @@ class PreparedCacheTests(unittest.TestCase):
             config.write_text('[[sources]]\nid="feed"\ntitle="Releases"\ntype="rss"\nurl="https://fixture.invalid/feed"\n')
             payload = ('<rss><channel>'+''.join(f'<item><title>Old {label}</title><link>https://fixture.invalid/{label.lower()}</link>'
                 f'<pubDate>{date}</pubDate><description>NEW_{label}_END</description></item>' for label in ('A','B'))+'</channel></rss>').encode()
-            bootstrap = f'''import dashboard,threading,time
+            bootstrap = f'''import item_cache, dashboard,threading,time
 from pathlib import Path
 owner=threading.get_ident()
 original=dashboard.item_summary
@@ -229,7 +230,7 @@ def summarize(item):
         while not Path({str(gate)!r}).exists() and time.monotonic()<deadline: time.sleep(.005)
         assert Path({str(gate)!r}).exists(), 'preparation test gate timed out'
     return original(item)
-dashboard.item_summary=summarize
+item_cache.item_summary=summarize
 dashboard.fetch_url=lambda *args,**kwargs:{payload!r}
 dashboard.main()
 '''

@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 import feed_sources
 from item_store import BodyStore, item_body
@@ -239,7 +240,7 @@ class ReleaseRevisionMigrationTests(unittest.TestCase):
                 return ensure(connection, name, historical[name], predicate)
             return ensure(connection, name, columns, predicate, *args, **kwargs)
         with mock.patch.object(queue_store, 'PROJECTION_VERSION', 2), \
-                mock.patch.object(dashboard, 'ITEM_SUMMARY_VERSION', 1), \
+                mock.patch.object(item_cache, 'ITEM_SUMMARY_VERSION', 1), \
                 mock.patch.object(dashboard.cache_projection, 'ensure_index', legacy_index), \
                 closing(dashboard.open_cache(path)) as connection:
             for candidate, rows in zip(configured, (notes('gemini-api'), notes('gemini-api', changed=True, financial=True))):

@@ -39,7 +39,7 @@ def probe(size=524288, strategy='current'):
         bootstrap = f'''
 import json, threading, time
 from pathlib import Path
-import dashboard, source_transport
+import item_content, dashboard, source_transport
 stats, workers = {{'cancelled':False}}, []
 original_init = dashboard.BackgroundWorker.__init__
 original_feed = dashboard.MediaExtractor.feed
@@ -74,7 +74,7 @@ if {strategy!r}=='control':
     original_extract=dashboard.extract_html_details
     def extract(value,*,check=None,media_only=False):
         return original_extract(value,check=None if media_only else check,media_only=media_only)
-    dashboard.extract_html_details=extract
+    item_content.extract_html_details=extract
 dashboard.BackgroundWorker.__init__=init
 dashboard.MediaExtractor.feed=feed
 dashboard.MediaExtractor.handle_starttag=start

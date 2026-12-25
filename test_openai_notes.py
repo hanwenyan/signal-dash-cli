@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 import feed_sources
 import release_sources
@@ -205,7 +206,7 @@ class OpenAINoteTests(unittest.TestCase):
             state = {key: row.get('_'+key, '') for key in dashboard.HTTP_STATE_FIELDS}
             before = connection.execute('SELECT * FROM items ORDER BY item_id').fetchall()
             with requests(response(markdown(), url=row['url'])), \
-                    mock.patch.object(dashboard, 'prepare_cache_items', side_effect=AssertionError('duplicate prepared')):
+                    mock.patch.object(item_cache, 'prepare_cache_items', side_effect=AssertionError('duplicate prepared')):
                 second = dashboard.refresh_prepared_source(row, state)
             self.assertIsNone(second.items)
             self.assertEqual(second.feed_digest, first.feed_digest)

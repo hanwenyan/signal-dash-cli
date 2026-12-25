@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 from benchmarks import refresh_contention as probe
 from item_store import BodyReference
@@ -81,7 +82,7 @@ class SourceFairnessTests(unittest.TestCase):
         update=dashboard.SourceRefresh(data,'key','"etag"','date','attempt','complete-digest')
         original=dashboard.prepare_cache_items
         with mock.patch.object(dashboard,'refresh_source',return_value=update), \
-             mock.patch.object(dashboard,'prepare_cache_items',wraps=original) as prepare:
+             mock.patch.object(item_cache,'prepare_cache_items',wraps=original) as prepare:
             actual=dashboard.refresh_prepared_source(SOURCE,{'etag':'previous'},force=True)
         prepare.assert_called_once_with('fixture',data,cooperative=True)
         self.assertEqual(actual[1:],update[1:])
@@ -98,7 +99,7 @@ class SourceFairnessTests(unittest.TestCase):
                 if item['title']==rows()[1]['title']:
                     raise ValueError('controlled preparation failure')
                 return original(item)
-            with mock.patch.object(dashboard,'item_summary',summarize), \
+            with mock.patch.object(item_cache,'item_summary',summarize), \
                  self.assertRaisesRegex(ValueError,'controlled preparation'):
                 dashboard.prepare_cache_items('fixture',rows(),cooperative=True)
             self.assertEqual(connection.execute('SELECT * FROM items').fetchall(),before)
@@ -162,9 +163,9 @@ class SourceFairnessTests(unittest.TestCase):
             return original(*args,**kwargs)
         worker=dashboard.BackgroundWorker(concurrency=2,max_pending=2)
         try:
-            with mock.patch.object(dashboard,'_source_prepare_lock',ObservedLock()), \
+            with mock.patch.object(item_cache,'_source_prepare_lock',ObservedLock()), \
                  mock.patch.object(dashboard,'refresh_source',fetch), \
-                 mock.patch.object(dashboard,'prepare_cache_items',prepare):
+                 mock.patch.object(item_cache,'prepare_cache_items',prepare):
                 for identity in ('a','b'):
                     self.assertTrue(worker.submit(('refresh',identity),dashboard.refresh_prepared_source,{**SOURCE,'id':identity}))
                 self.assertTrue(first_entered.wait(2))

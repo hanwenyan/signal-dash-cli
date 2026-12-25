@@ -26,6 +26,7 @@ args = parser.parse_args()
 if not 2<=args.sources<=40 or not 1<=args.items<=1287 or not 0<=args.write_delay_ms<=20:
     parser.error('sources 2..40, items 1..1287, write delay 0..20ms')
 sys.path.insert(0,str(args.repo.resolve()))
+import item_cache
 import dashboard
 from item_store import BodyStore
 from test_dashboard import GridWindow
@@ -105,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='signal-dash-refresh-burst-') as directo
     stack.enter_context(mock.patch.object(dashboard.time,'time',return_value=NOW))
     stack.enter_context(mock.patch.object(dashboard.time,'monotonic',return_value=100))
     stack.enter_context(mock.patch.object(dashboard,'BackgroundWorker',ImmediateWorker))
-    stack.enter_context(mock.patch.object(dashboard,'cache_items',side_effect=commit))
+    stack.enter_context(mock.patch.object(item_cache,'cache_items',side_effect=commit))
     stack.enter_context(mock.patch.object(dashboard,'InlineImage'))
     stack.enter_context(mock.patch.object(dashboard,'clear_terminal_graphics'))
     stack.enter_context(mock.patch.object(curses,'ACS_HLINE',0,create=True))

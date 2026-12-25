@@ -5,6 +5,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 from benchmarks import refresh_contention
 
@@ -52,7 +53,7 @@ class BatchedWritesTests(unittest.TestCase):
             with self.subTest(limit=limit),contextlib.closing(dashboard.open_cache(':memory:')) as current, \
                  contextlib.closing(dashboard.open_cache(':memory:')) as old:
                 actual=self.exercise(current,limit)
-                with mock.patch.object(dashboard,'upsert_prepared_items',refresh_contention.legacy_write):
+                with mock.patch.object(item_cache,'upsert_prepared_items',refresh_contention.legacy_write):
                     expected=self.exercise(old,limit)
                 self.assertEqual(actual,expected)
 

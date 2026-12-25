@@ -8,6 +8,8 @@ import unittest
 import weakref
 from unittest import mock
 
+import item_content
+import item_cache
 import dashboard
 from item_store import BodyReference, BodyStore, BodyUnavailable, body_digest, item_body
 from test_dashboard import GridWindow, TerminalHarness
@@ -52,7 +54,7 @@ class ArchivedBodyTests(unittest.TestCase):
         sources = [{'id': source, 'title': source, 'type': 'rss',
                     '_items': dashboard.cached_items(self.connection, source, body_store=self.store)}
                    for source in ('reddit', 'other')]
-        with mock.patch.object(dashboard, 'html_details', side_effect=AssertionError('queue parsed HTML')):
+        with mock.patch.object(item_content, 'html_details', side_effect=AssertionError('queue parsed HTML')):
             for source in sources:
                 dashboard.apply_source_filters(source)
             for view, _ in dashboard.VIRTUAL_VIEWS:
@@ -70,7 +72,7 @@ class ArchivedBodyTests(unittest.TestCase):
         self.seed()
         statements = []
         self.connection.set_trace_callback(statements.append)
-        with mock.patch.object(dashboard, 'html_details', side_effect=AssertionError('warm queue parsed HTML')):
+        with mock.patch.object(item_content, 'html_details', side_effect=AssertionError('warm queue parsed HTML')):
             loaded = dashboard.cached_items(self.connection, 'fixture', body_store=self.store)
         self.connection.set_trace_callback(None)
         self.assertEqual(len(loaded), 1)
@@ -118,7 +120,7 @@ class ArchivedBodyTests(unittest.TestCase):
                 raise ValueError('controlled summary failure')
             return original(item)
 
-        with mock.patch.object(dashboard, 'item_summary', fail):
+        with mock.patch.object(item_cache, 'item_summary', fail):
             with self.assertRaisesRegex(ValueError, 'controlled summary failure'):
                 dashboard.cached_items(self.connection, 'fixture', body_store=self.store)
         self.assertEqual(self.connection.execute('SELECT count(*) FROM items WHERE summary IS NOT NULL').fetchone()[0], 0)

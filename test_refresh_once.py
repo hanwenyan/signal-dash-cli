@@ -13,6 +13,8 @@ import time
 import unittest
 from unittest import mock
 
+import item_content
+import item_cache
 import dashboard
 from cache_lease import CacheBusy, CacheLease
 from item_store import BodyStore, item_body
@@ -68,7 +70,9 @@ class RefreshOnceTests(unittest.TestCase):
         with mock.patch.object(dashboard.time, 'time', return_value=1001), contextlib.ExitStack() as stack:
             for name in ('refresh_source', 'cached_items', 'item_body', 'BodyStore', 'load_gmail',
                          'load_comments', 'materialize_image', 'materialize_video_thumbnail', 'BackgroundWorker'):
-                stack.enter_context(mock.patch.object(dashboard, name, side_effect=AssertionError(name)))
+                for module in (dashboard, item_cache, item_content):
+                    if hasattr(module, name):
+                        stack.enter_context(mock.patch.object(module, name, side_effect=AssertionError(name)))
             result = dashboard.refresh_once(self.connection, [source])
         self.assertEqual((result['not_due'], result['attempted']), (1, 0))
         self.assertEqual(self.connection.total_changes, before)

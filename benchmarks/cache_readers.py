@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix='signal-dash-held-reader-') as directory
     with contextlib.closing(dashboard.open_cache(cache)) as connection:
         dashboard.cache_items(connection,'feed',old,retain_days=30)
         journal=connection.execute('PRAGMA journal_mode').fetchone()[0]
-    bootstrap=f'''import contextlib,dashboard,json,sqlite3,threading,time
+    bootstrap=f'''import contextlib,dashboard,item_cache,json,sqlite3,threading,time
 from pathlib import Path
 root=Path({str(root)!r})
 def reader():
@@ -88,7 +88,7 @@ if hasattr(dashboard,'ui_writes'):
         return published(self,result)
     SerialWrites._publish=publish
 dashboard.fetch_url=fetch
-dashboard.cache_items=commit
+item_cache.cache_items=commit
 dashboard.main()
 '''
     with TerminalHarness('--config',str(config),'--cache',str(cache),bootstrap=bootstrap) as terminal:

@@ -82,7 +82,7 @@ def fixture(count, source_count, repetitions):
         def metadata(connection, identity, items, **options):
             return original_cache(connection, identity, [{**row, 'title': 'Needle '+row['title'], 'source': 'Fixture '+identity}
                                                         for row in items], **options)
-        with mock.patch.object(dashboard, 'cache_items', side_effect=metadata):
+        with mock.patch.object(dashboard, 'cache_items', side_effect=metadata):  # seed() calls it by this name.
             sources = seed(connection, count, source_count, False)
         original, changes = archive_digest(connection), connection.total_changes
         observations = []

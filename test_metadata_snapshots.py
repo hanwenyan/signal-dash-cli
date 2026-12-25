@@ -5,6 +5,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 import finance_sources
 from item_store import BodyStore
@@ -73,14 +74,14 @@ class MetadataSnapshotTests(unittest.TestCase):
                 before = self.originals(connection)
                 state = self.state(connection, config)
                 with self.fetched(data, '"fresh"') as calls, \
-                     mock.patch.object(dashboard, 'prepare_cache_items', side_effect=AssertionError('unchanged preparation')):
+                     mock.patch.object(item_cache, 'prepare_cache_items', side_effect=AssertionError('unchanged preparation')):
                     update = dashboard.refresh_prepared_source(config, state)
                 self.assertEqual(calls.call_count, 1)
                 self.assertIsNone(update.items)
                 self.assertEqual(update.feed_digest, initial.feed_digest)
                 changes = connection.total_changes
                 with mock.patch.object(dashboard.time, 'time', return_value=NOW + 300), \
-                     mock.patch.object(dashboard, 'cache_items', side_effect=AssertionError('unchanged import')):
+                     mock.patch.object(item_cache, 'cache_items', side_effect=AssertionError('unchanged import')):
                     self.assertFalse(dashboard.commit_source_refresh(connection, config, update))
                 self.assertEqual(connection.total_changes - changes, 1)
                 self.assertEqual(self.originals(connection), before)
@@ -255,7 +256,7 @@ class MetadataSnapshotTests(unittest.TestCase):
                 return responses['huggingface' if 'huggingface.co' in url else 'sec']
             with mock.patch.object(dashboard, 'fetch_url', side_effect=fetch) as calls, \
                  mock.patch.object(dashboard, 'collection_due', return_value=True), \
-                 mock.patch.object(dashboard, 'prepare_cache_items', side_effect=AssertionError('unchanged rows prepared')):
+                 mock.patch.object(item_cache, 'prepare_cache_items', side_effect=AssertionError('unchanged rows prepared')):
                 result = dashboard.refresh_once(connection, configs, timeout_seconds=3)
             self.assertEqual((result['unchanged'], result['updated'], result['failed']), (2, 0, 0))
             self.assertEqual(calls.call_count, 2)

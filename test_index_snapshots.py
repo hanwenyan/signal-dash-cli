@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 import feed_sources
 from test_financial_reports import packet as reports, report
@@ -85,7 +86,7 @@ class IndexSnapshotTests(unittest.TestCase):
                 self.assertIsNone(update.items)
                 self.assertRegex(update.feed_digest, r'^[0-9a-f]{64}$')
                 writes = self.connection.total_changes
-                with mock.patch.object(dashboard, 'cache_items', side_effect=AssertionError('unchanged rows rewritten')):
+                with mock.patch.object(item_cache, 'cache_items', side_effect=AssertionError('unchanged rows rewritten')):
                     self.assertFalse(dashboard.commit_source_refresh(self.connection, source, update))
                 self.assertEqual(self.connection.total_changes - writes, 1)  # Health only.
                 self.assertEqual(self.rows(), before)

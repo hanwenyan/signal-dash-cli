@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 import urllib.parse
 
+import item_cache
 import dashboard
 import feed_identity
 import flag_writes
@@ -170,7 +171,7 @@ class StoryMigrationTests(unittest.TestCase):
             statements = []
             connection.set_trace_callback(statements.append)
             try:
-                with mock.patch.object(dashboard, 'item_summary', side_effect=AssertionError('trusted media/body summary rebuilt')):
+                with mock.patch.object(item_cache, 'item_summary', side_effect=AssertionError('trusted media/body summary rebuilt')):
                     dashboard.ensure_item_summaries(connection, 'a')
             finally: connection.set_trace_callback(None)
             self.assertEqual(len([sql for sql in statements if sql.startswith('SELECT data FROM items')]), 2)
@@ -188,7 +189,7 @@ class StoryMigrationTests(unittest.TestCase):
                         else: connection.execute('UPDATE items SET summary=?,queue_digest=? WHERE item_id=(SELECT item_id FROM items ORDER BY position LIMIT 1)', ('[]', hashlib.sha256(b'[]').hexdigest()))
                     before = connection.execute(f'SELECT {ORIGINAL} FROM items ORDER BY item_id').fetchall()
                     native = dashboard.item_summary
-                    with mock.patch.object(dashboard, 'item_summary', wraps=native) as build:
+                    with mock.patch.object(item_cache, 'item_summary', wraps=native) as build:
                         dashboard.ensure_item_summaries(connection, 'a')
                     self.assertEqual(build.call_count, 1)
                     self.assertEqual(connection.execute(f'SELECT {ORIGINAL} FROM items ORDER BY item_id').fetchall(), before)

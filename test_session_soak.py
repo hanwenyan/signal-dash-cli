@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from benchmarks import session_soak as soak
+import item_cache
 import dashboard
 
 
@@ -489,7 +490,8 @@ class SessionProbeIntegration(unittest.TestCase):
             return original(connection, identity, items, *args, **kwargs)
         with tempfile.TemporaryFile(mode='w+') as sink, \
              mock.patch.object(soak, 'process_rss', return_value=None), \
-             mock.patch.object(dashboard, 'cache_items', cache), contextlib.redirect_stdout(sink):
+             mock.patch.object(dashboard, 'cache_items', cache), mock.patch.object(item_cache, 'cache_items', cache), \
+             contextlib.redirect_stdout(sink):
             report = soak.run(seconds=2, records=100, source_count=2, pace_ms=20)
         self.assertGreaterEqual(len(admitted), 20)
         # This regression is about deterministic admission. Fast selection can
@@ -540,7 +542,7 @@ class SessionProbeIntegration(unittest.TestCase):
              mock.patch.object(soak, 'process_rss', side_effect=AssertionError('default OS RSS probe')), \
              mock.patch.object(dashboard, 'run_ui', run_ui), \
              mock.patch.object(dashboard, 'draw', verify_draw), \
-             mock.patch.object(dashboard, 'prepare_cache_items', prepare), \
+             mock.patch.object(item_cache, 'prepare_cache_items', prepare), \
              contextlib.redirect_stdout(sink):
             output = Path(directory)/'report.json'
             report = soak.run(seconds=2, records=100, source_count=2, pace_ms=20, output=output, attribute=True)

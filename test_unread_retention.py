@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 from item_store import BodyStore, item_body
 from test_dashboard import TerminalHarness
@@ -54,7 +55,7 @@ class UnreadRetentionTests(unittest.TestCase):
         self.seed(initial)
         with self.connection:
             self.connection.execute("UPDATE items SET read=1 WHERE json_extract(data, '$.title') LIKE 'read-%'")
-        with mock.patch.object(dashboard, "MAX_RSS_HISTORY_ITEMS", 2), \
+        with mock.patch.object(item_cache, "MAX_RSS_HISTORY_ITEMS", 2), \
              mock.patch.object(dashboard.time, "time", return_value=1001):
             dashboard.cache_items(self.connection, "feed", [post("new-unread")], retain_days=30)
         self.assertEqual(self.titles(), ["new-unread", "read-0", "unread-0", "read-1", "unread-1", "unread-2"])
@@ -108,7 +109,7 @@ class UnreadRetentionTests(unittest.TestCase):
         dashboard.set_item_flag(self.connection, "feed", rows[2], "hidden", True)
         self.seed(["other"], source="other")
         other = self.connection.execute("SELECT * FROM items WHERE source_id='other'").fetchall()
-        with mock.patch.object(dashboard, "MAX_RSS_HISTORY_ITEMS", 1), \
+        with mock.patch.object(item_cache, "MAX_RSS_HISTORY_ITEMS", 1), \
              mock.patch.object(dashboard.time, "time", return_value=1001):
             dashboard.cache_items(self.connection, "feed", [post("new")], retain_days=30)
         self.assertEqual(self.titles(), ["new", "read-0", "saved", "unread"])

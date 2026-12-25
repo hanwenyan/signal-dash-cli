@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import item_content
 import dashboard
 from item_store import BodyReference, BodyStore
 from test_dashboard import TerminalHarness
@@ -49,6 +50,7 @@ class ReaderHeaderTests(unittest.TestCase):
                     item = {**self.item, **change}
                     expected = self.expected(item)
                     with mock.patch.object(dashboard, 'item_body', side_effect=AssertionError('body reloaded')), \
+                         mock.patch.object(item_content, 'item_body', side_effect=AssertionError('body reloaded')), \
                          mock.patch.object(dashboard, 'formatted_preview_lines', side_effect=AssertionError('body rewrapped')):
                         self.assertEqual(self.layout.render(item, [], 'post', 50), expected)
 

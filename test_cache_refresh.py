@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 from item_store import BodyStore, item_body
 
@@ -121,7 +122,7 @@ class CacheRefreshTests(unittest.TestCase):
         loaded = dashboard.cached_items(self.connection, "feed")
         dashboard.set_item_flag(self.connection, "feed", loaded[0], "saved", True)
         dashboard.set_item_flag(self.connection, "feed", loaded[1], "hidden", True)
-        with mock.patch.object(dashboard, "MAX_RSS_HISTORY_ITEMS", 3):
+        with mock.patch.object(item_cache, "MAX_RSS_HISTORY_ITEMS", 3):
             dashboard.cache_items(self.connection, "feed", [post(title) for title in ("C", "A", "B", "D")],
                                   retain_days=30, retain_unread=False)
         self.assertEqual(self.titles(), ["C", "A", "B", "saved"])
@@ -142,7 +143,7 @@ class CacheRefreshTests(unittest.TestCase):
             return original(item)
 
         update = dashboard.SourceRefresh([post("saved", "CHANGED_BODY"), post("fail")], "request-two", '"two"')
-        with mock.patch.object(dashboard, "item_summary", side_effect=fail), \
+        with mock.patch.object(item_cache, "item_summary", side_effect=fail), \
              self.assertRaisesRegex(ValueError, "controlled summary failure"):
             dashboard.cache_items(self.connection, "feed", update.items, http_state=update)
         self.assertEqual(self.snapshot(), before)

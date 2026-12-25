@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import item_content
 import dashboard
 from item_store import BodyReference,BodyStore
 import queue_store
@@ -114,7 +115,7 @@ class RemoteMediaTests(unittest.TestCase):
     def test_legacy_remote_fields_are_filtered_without_loading_the_body(self):
         invalid={'_kind':'feed','image':'file:///private/owned.png','images':json.dumps([
             '/private/owned.png','https://fixture.invalid/allowed.png','poster:file:///private/owned.mp4'])}
-        with mock.patch.object(dashboard,'html_images',side_effect=AssertionError('body extraction')):
+        with mock.patch.object(item_content,'html_images',side_effect=AssertionError('body extraction')):
             self.assertEqual(dashboard.item_images(invalid),['https://fixture.invalid/allowed.png'])
             self.assertEqual(dashboard.current_media_url(invalid),'https://fixture.invalid/allowed.png')
 

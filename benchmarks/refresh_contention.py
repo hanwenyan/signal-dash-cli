@@ -24,6 +24,7 @@ import time
 from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import item_cache
 import dashboard
 from benchmarks.queue_counts import NOW,seed
 from benchmarks.reader_cpu import body_text
@@ -132,7 +133,7 @@ def probe(count=5000,source_count=8,repetitions=5,busy=0,switch_ms=None,legacy=F
          measured_cache(Path(directory)/'cache.sqlite3') as connection, \
          contextlib.closing(BodyStore(connection)) as bodies,contextlib.ExitStack() as stack:
         if legacy:
-            stack.enter_context(mock.patch.object(dashboard,'upsert_prepared_items',legacy_write))
+            stack.enter_context(mock.patch.object(item_cache,'upsert_prepared_items',legacy_write))
         stack.callback(dashboard.clear_content_caches)
         stack.enter_context(mock.patch.object(dashboard.time,'time',lambda:NOW))
         stack.enter_context(mock.patch.multiple(curses,ACS_HLINE=0,ACS_VLINE=0,create=True))

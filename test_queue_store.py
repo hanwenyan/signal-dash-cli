@@ -12,6 +12,7 @@ import unittest
 import weakref
 from unittest import mock
 
+import item_content
 import dashboard
 from item_store import BodyStore, item_body
 from test_dashboard import GridWindow
@@ -100,7 +101,7 @@ class PagedQueueTests(unittest.TestCase):
                         for i in range(1100)])
         store = self.store()
         rows = store.rows(source_id='a')
-        with mock.patch.object(dashboard, 'html_details', side_effect=AssertionError('queue parsed HTML')):
+        with mock.patch.object(item_content, 'html_details', side_effect=AssertionError('queue parsed HTML')):
             self.assertEqual(len(rows), 1100)
             self.assertEqual(rows.unread_count, 1100)
             self.assertEqual(store.cache_stats()['decoded_rows'], 0)

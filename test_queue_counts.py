@@ -4,6 +4,7 @@ import contextlib
 import unittest
 from unittest import mock
 
+import item_cache
 import dashboard
 import queue_store
 from item_store import BodyStore
@@ -376,7 +377,7 @@ class QueueCountTests(unittest.TestCase):
             self.connection.execute("UPDATE items SET updated_at=? WHERE source_id='a'", (dashboard.time.time(),))
         store.invalidate()
         store.counts()
-        with mock.patch.object(dashboard, 'MAX_RSS_HISTORY_ITEMS', 2):
+        with mock.patch.object(item_cache, 'MAX_RSS_HISTORY_ITEMS', 2):
             self.refresh_with_delta(store, 'a', [{'title': f'Read {index}', 'body': f'OWN_READ_{index}'}
                                                for index in range(5)], retain_unread=False)
         self.assertEqual(store.counts(), self.oracle())

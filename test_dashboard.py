@@ -20,6 +20,8 @@ import weakref
 from unittest import mock
 from datetime import datetime, timezone
 
+import item_content
+import item_cache
 import dashboard
 
 
@@ -556,7 +558,7 @@ class DashboardStateTests(unittest.TestCase):
             dashboard.set_item_flag(connection, "rss", saved, "saved", True)
             dashboard.set_item_flag(connection, "rss", hidden, "hidden", True)
             connection.execute("UPDATE items SET updated_at=0 WHERE source_id='rss'")
-            with mock.patch.object(dashboard, "MAX_RSS_HISTORY_ITEMS", 3):
+            with mock.patch.object(item_cache, "MAX_RSS_HISTORY_ITEMS", 3):
                 for index in range(6):
                     dashboard.cache_items(connection, "rss", [{"title": f"Post {index}"}],
                                           retain_days=30, retain_unread=False)
@@ -1054,7 +1056,7 @@ class ReadViewPerformanceTests(unittest.TestCase):
             targets = [*sources[0]["_items"][:2], sources[1]["_items"][0], sources[2]["_items"][0], sources[1]["_items"][1]]
             for target in targets:
                 dashboard.set_item_flag(connection, target["_source_id"], target, "read", True)
-                with mock.patch.object(dashboard, "view_items", side_effect=AssertionError("full view rebuild")), mock.patch.object(dashboard, "story_url", wraps=dashboard.story_url) as urls:
+                with mock.patch.object(dashboard, "view_items", side_effect=AssertionError("full view rebuild")), mock.patch.object(item_content, "story_url", wraps=dashboard.story_url) as urls:
                     dashboard.refresh_read_views(sources)
                     self.assertLessEqual(urls.call_count, 2, "unchanged history was reparsed on a read update")
                 self.assertEqual([id(source["_display_items"]) for source in sources[:4]], display_ids)
@@ -1439,14 +1441,14 @@ class TerminalIntegrationTests(unittest.TestCase):
             config = Path(directory) / "dashboard.toml"
             config.write_text('[[sources]]\nid="feed"\ntype="rss"\nurl="https://example.com/feed"\n')
             bootstrap = (
-                "import dashboard\n"
+                "import source_health, dashboard\n"
                 "revision = 0\n"
                 "def fetch(source, fetch=None):\n"
                 "    global revision\n"
                 "    revision += 1\n"
                 f"    return [{{'title': f'TIMER_REVISION_{{revision}}', 'url': 'https://example.com/post', 'published': {TODAY_FIXTURE_DAY!r}}}]\n"
                 "dashboard.source_items = fetch\n"
-                "dashboard.DEFAULT_REFRESH_SECONDS = 0.15\n"
+                "source_health.DEFAULT_REFRESH_SECONDS = 0.15\n"
                 "dashboard.main()\n"
             )
             with TerminalHarness("--config", str(config), "--cache", ":memory:", bootstrap=bootstrap) as terminal:

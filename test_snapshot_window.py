@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import item_content
+import item_cache
 import dashboard
 from test_dashboard import GridWindow, TerminalHarness
 
@@ -48,7 +50,7 @@ class SnapshotWindowStorageTests(unittest.TestCase):
         rows = [post(0, '2026-10-14'), post(1, '2026-10-15T12:00:00.25Z'),
                 post(2, '1970-01-01T00:00:00Z'), post(3, '1960-01-01'),
                 post(4, 'not a date'), post(5, '')]
-        with mock.patch.object(dashboard, 'timestamp_seconds', wraps=dashboard.timestamp_seconds) as parse:
+        with mock.patch.object(item_cache, 'timestamp_seconds', wraps=dashboard.timestamp_seconds) as parse:
             prepared = dashboard.prepare_cache_items('feed', rows)
         self.assertEqual(parse.call_count, len(rows))
         self.assertEqual(prepared.oldest_at, datetime(1960, 1, 1, tzinfo=timezone.utc).timestamp())
@@ -219,7 +221,7 @@ class SnapshotWindowHealthTests(unittest.TestCase):
         class NoScan(list):
             def __iter__(self):raise AssertionError('archive scan')
         source = self.source(_items=NoScan([post('old', '2000-01-01')]))
-        with mock.patch.object(dashboard, 'item_body', side_effect=AssertionError('body read')), \
+        with mock.patch.object(item_content, 'item_body', side_effect=AssertionError('body read')), \
              mock.patch.object(dashboard, 'fetch_url', side_effect=AssertionError('network')):
             row = dashboard.source_health_item(source, NOW)
         body = dashboard.html_to_text(row['body'])

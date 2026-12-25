@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
 
+import item_cache
 import dashboard
 import rss_sources
 from item_store import BodyStore, item_body
@@ -151,7 +152,7 @@ class FeedCacheIntegrationTests(unittest.TestCase):
         now = time.time() + 1000
         with mock.patch.object(dashboard.time, 'time', return_value=now), \
                 mock.patch.object(dashboard, 'fetch_url', side_effect=self.fetch(rss(120))), \
-                mock.patch.object(dashboard, 'cache_items', side_effect=AssertionError('identical rows rewritten')):
+                mock.patch.object(item_cache, 'cache_items', side_effect=AssertionError('identical rows rewritten')):
             report = dashboard.refresh_once(self.connection, [self.source], timeout_seconds=3)
         self.assertEqual((report['unchanged'], report['updated']), (1, 0))
         self.assertEqual(self.connection.execute('SELECT * FROM items ORDER BY item_id').fetchall(), before)
