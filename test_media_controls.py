@@ -266,7 +266,7 @@ dashboard.materialize_image=prepare
 original_draw=dashboard.draw
 def draw(*args,**kwargs):
     result=original_draw(*args,**kwargs)
-    frame=__import__('sys')._getframe(1).f_locals
+    frame=vars(__import__('sys')._getframe(1).f_locals['self'])
     stats['pending']=max(stats['pending'],len(frame['image_worker'].pending))
     item=args[3][args[4]] if args[3] else {{}}
     state={{'focus':args[7],'media':dashboard.media_index(item),'expanded':kwargs.get('media_expanded',False),

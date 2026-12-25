@@ -472,7 +472,7 @@ def run(seconds=300, records=5000, source_count=8, pace_ms=100, trace=False, out
 
         def draw(*args, **kwargs):
             nonlocal next_sample
-            frame = sys._getframe(1).f_locals
+            frame = vars(sys._getframe(1).f_locals['self'])
             before = time.perf_counter()
             result = original_draw(*args, **kwargs)
             draws.add((time.perf_counter()-before)*1000)

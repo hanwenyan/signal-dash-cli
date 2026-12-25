@@ -1249,7 +1249,7 @@ class TerminalIntegrationTests(unittest.TestCase):
                 "    return original_items(source, fetch) if loads == 1 else [{'title': 'Replacement', 'body': 'REPLACEMENT_READY'}]\n"
                 "def fail(*args):\n    raise ValueError('controlled failed image')\n"
                 "def draw(*args, **kwargs):\n"
-                "    errors = sys._getframe(1).f_locals['image_errors']\n"
+                "    errors = sys._getframe(1).f_locals['self'].image_errors\n"
                 "    if args[3] and args[3][0]['title'].startswith('Old') and len(errors) == 3:\n"
                 "        stats['before'] = len(errors)\n        args = (*args[:6], 'FAILURE_HISTORY_READY', *args[7:])\n"
                 "    elif args[3] and args[3][0]['title'] == 'Replacement':\n        stats['after'] = len(errors)\n"

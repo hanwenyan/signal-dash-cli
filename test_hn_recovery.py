@@ -338,7 +338,7 @@ def frame(*args,**kwargs):
             cells=b'\\n'.join(args[0].instr(row,0,width-1) for row in range(height))
             if b'OLD_BODY_2_END' in cells and 'before' not in stats:
                 stats['before']=selected['_item_id']
-                owner=sys._getframe(1).f_locals['worker']._source_transport.processes
+                owner=sys._getframe(1).f_locals['self'].worker._source_transport.processes
                 pid=json.loads(Path({str(held)!r}).read_text())['pid']
                 stats['busy_input']=any(process.pid==pid and owner._exit_status(process) is None for process in tuple(owner._active))
                 print('HN_BUSY_INPUT_READY',flush=True)

@@ -3808,1377 +3808,1575 @@ def _run_ui(
     # Scope ownership to this UI invocation, not interpreter shutdown. Direct
     # callers/tests and caught errors must release exactly the same resources.
     with ExitStack() as cleanup:
-        _run_ui_loop(stdscr, sources, connection, initial_status, body_store,
-                     queues, checkpoints, sidebar, restart_notice, writes, cleanup=cleanup)
+        UiSession(stdscr, sources, connection, initial_status, body_store,
+                  queues, checkpoints, sidebar, restart_notice, writes, cleanup=cleanup).run()
 
 
-def _run_ui_loop(
-    stdscr: curses.window,
-    sources: list[dict[str, str]],
-    connection: sqlite3.Connection,
-    initial_status: str,
-    body_store: BodyStore | None = None,
-    queues: queue_store.QueueStore | None = None,
-    checkpoints: cache_backend.Checkpoints | None = None,
-    sidebar: source_groups.Sidebar | None = None,
-    restart_notice: RestartNotice | None = None,
-    writes: ui_writes.Writes | None = None,
-    *,
-    cleanup: ExitStack,
-) -> None:
-    try:
-        curses.start_color()
-        curses.use_default_colors()
-        curses.init_pair(1, -1, -1)
-        stdscr.bkgd(" ", curses.color_pair(1))
-    except curses.error:
-        pass
-    try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
-    # Read escape sequences ourselves. macOS ships an old ncurses that cannot
-    # report wheel-down reliably, while Ghostty emits standard SGR mouse input.
-    stdscr.keypad(False)
-    input_reader = InputReader(stdscr)
-    cleanup.callback(input_reader.clear)
-    frame_stack=ExitStack()
-    if writes:cleanup.callback(writes.close)
-    clear_terminal_graphics()
-    stdscr.clearok(True)
-    source_selected, item_selected, preview_scroll = 0, 0, 0
-    sources_top = items_top = None
-    status, renderer, focus = initial_status, "kitty", "sources"
-    if checkpoints:
-        cleanup.callback(checkpoints.close)
-    inline_image = InlineImage()
-    cleanup.callback(inline_image.clear)
-    reader_layout = ReaderLayout(worker_factory=BackgroundWorker)
-    cleanup.callback(reader_layout.close)
-    metadata=None
-    if writes and queues and body_store is not None and body_store.readonly_uri:
-        pin=writes._pin.pin() if writes._pin is not None else None
-        metadata=metadata_pages.Pages(body_store.readonly_uri,queues,deduplicate_items,pin=pin)
-        cleanup.callback(metadata.close)
-    hide_undo = HideUndo()
-    read_all = None  # (scope, frozen receipts, prompt) waiting for a confirming second M.
-    cleanup.callback(hide_undo.clear)
-    search_results = (queue_search.QueueSearch(extract_text=search_body_text, deduplicate=deduplicate_items,
-                                             worker_factory=BackgroundWorker) if queues else ArchiveSearch())
-    cleanup.callback(search_results.close)
-    worker = BackgroundWorker(concurrency=3, max_pending=MAX_SOURCE_PENDING)
-    cleanup.callback(worker.close)
-    comment_worker = BackgroundWorker(max_pending=MAX_COMMENTS_PENDING)
-    cleanup.callback(comment_worker.close)
-    image_temp = tempfile.TemporaryDirectory(prefix="ghostty-dashboard-")
-    try:
-        image_processes = PreviewProcesses()
-        cleanup.callback(image_processes.close)
-        image_worker = BackgroundWorker(concurrency=2, on_close=image_temp.cleanup,
-                                        max_pending=MAX_IMAGES_PREFETCHED, daemon=False)
-    except BaseException:
-        image_temp.cleanup()
-        raise
-    # Once admitted, the final image worker owns directory cleanup: do not
-    # remove staging files while a cancelled preparation still uses them.
-    # Keep those two threads alive through interpreter shutdown so temporary
-    # directory finalizers cannot overtake their cancelled context unwinding.
-    cleanup.callback(image_worker.close)
-    cleanup.callback(frame_stack.close)  # End a key frame before graphics/worker cleanup can wait.
-    last_click_at = 0.0
-    last_click_position = (-1, -1)
-    reader_action = -1
-    media_expanded = False
-    author_panel = None
-    preview_mode = "post"
-    search_query = ""
-    search_source_id = sources[source_selected]["id"]
-    include_filtered = False
-    health_bookmark: tuple[str, dict[str, str], int, str, str, int, str] | None = None
-    selection_to_restore: dict[str, str] | None = None
-    pending_read_selection: tuple[str, int, dict[str, str]] | None = None
-    comments_cache: OrderedDict[str, list[dict[str, object]]] = OrderedDict()
-    image_cache = PreviewCache(Path(image_temp.name), max_entries=MAX_IMAGES_CACHED, max_bytes=IMAGE_CACHE_BYTES)
-    comment_errors: OrderedDict[str, str] = OrderedDict()
-    image_errors: OrderedDict[str, str] = OrderedDict()
-    sources_by_id = {source["id"]: source for source in sources}
-    refresh_batch = refresh_batches.Cycle() if writes else None
-    if refresh_batch is not None:cleanup.callback(refresh_batch.clear)
-    staging = refresh_batches.Staging() if writes else None
-    expired_refreshes = set()
+ENTER_KEYS = (10, 13, curses.KEY_ENTER)
+ITEM_KEYS = tuple(map(ord, "msxaoyvVe[]"))  # Keys that act on the selected post.
 
-    def stage_refresh(source, state, force):
-        result = refresh_write_source(source, state, force)
-        return staging.store(result) if source['type'] in HISTORY_SOURCE_TYPES else result
 
-    refresh = RefreshSchedule(sources,fetch=stage_refresh,batch=refresh_batch) if writes else RefreshSchedule(sources)
-    if refresh.submit_due(worker):
-        status = "Refreshing sources in the background; cached content stays available."
-    ready_results: list[WorkResult] = []
-    ready_image_results: list[WorkResult] = []
-    pending_key: int | MouseEvent | None = None
-    last_content_key: tuple[str, str, str, str, str] | None = None
-    view_revision, next_view_update = -1, 0.0
-    read_revision: int | None = None
-    items: list[dict[str, str]] = []
-    rendered_source_id = ""
-    rendered_item={}
-    pending_target=None
-    pending_location=None
-    rendered_view=pending_click_view=None
-    quitting=False
-    metadata_anchor=None
-    metadata_origin=None
-    metadata_read=None
-    metadata_action=None
-    metadata_quit=False
+class UiSession:
+    """One run of the reader: its state, and one method per step or key.
 
-    def capture_input_target():
+    run() repeats turn(): pin the cache, take in finished work, draw, wait for
+    one key and act on it. A step that ends the turn early returns a false value.
+    """
+
+    def __init__(self, stdscr: curses.window, sources: list[dict[str, str]], connection: sqlite3.Connection,
+                 initial_status: str, body_store: BodyStore | None, queues: queue_store.QueueStore | None,
+                 checkpoints: cache_backend.Checkpoints | None, sidebar: source_groups.Sidebar | None,
+                 restart_notice: RestartNotice | None, writes: ui_writes.Writes | None, *, cleanup: ExitStack) -> None:
+        self.stdscr, self.sources, self.connection, self.body_store = stdscr, sources, connection, body_store
+        self.queues, self.checkpoints, self.sidebar = queues, checkpoints, sidebar
+        self.restart_notice, self.writes = restart_notice, writes
+        self.done = False
+        self.start_terminal(cleanup)
+        self.source_selected, self.item_selected, self.preview_scroll = 0, 0, 0
+        self.sources_top = self.items_top = None
+        self.status, self.renderer, self.focus = initial_status, "kitty", "sources"
+        self.start_readers(cleanup)
+        self.start_workers(cleanup)
+        # Clicks, focus and the open post.
+        self.last_click_at = 0.0
+        self.last_click_position = (-1, -1)
+        self.reader_action = -1
+        self.media_expanded = False
+        self.author_panel = None
+        self.preview_mode = "post"
+        self.search_query = ""
+        self.search_source_id = self.sources[self.source_selected]["id"]
+        self.include_filtered = False
+        self.health_bookmark: tuple[str, dict[str, str], int, str, str, int, str] | None = None
+        self.selection_to_restore: dict[str, str] | None = None
+        self.pending_read_selection: tuple[str, int, dict[str, str]] | None = None
+        # Bounded results of background work.
+        self.comments_cache: OrderedDict[str, list[dict[str, object]]] = OrderedDict()
+        self.image_cache = PreviewCache(Path(self.image_temp.name), max_entries=MAX_IMAGES_CACHED, max_bytes=IMAGE_CACHE_BYTES)
+        self.comment_errors: OrderedDict[str, str] = OrderedDict()
+        self.image_errors: OrderedDict[str, str] = OrderedDict()
+        self.sources_by_id = {source["id"]: source for source in self.sources}
+        self.start_refresh(cleanup)
+        # Work and keys carried from one turn to the next.
+        self.ready_results: list[WorkResult] = []
+        self.ready_image_results: list[WorkResult] = []
+        self.pending_key: int | MouseEvent | None = None
+        self.last_content_key: tuple[str, str, str, str, str] | None = None
+        self.view_revision, self.next_view_update = -1, 0.0
+        self.read_revision: int | None = None
+        self.items: list[dict[str, str]] = []
+        # What was last drawn, and actions waiting for it to become current.
+        self.rendered_source_id = ""
+        self.rendered_item={}
+        self.pending_target=None
+        self.pending_location=None
+        self.rendered_view=self.pending_click_view=None
+        self.quitting=False
+        self.metadata_anchor=None
+        self.metadata_origin=None
+        self.metadata_read=None
+        self.metadata_action=None
+        self.metadata_quit=False
+        # The current view, replaced on every turn.
+        self.source, self.item, self.post_id = sources[self.source_selected], {}, ""
+        self.metadata_loading, self.metadata_error, self.prepared = False, '', None
+        self.metadata_requested_index = self.max_scroll = 0
+
+    def start_terminal(self, cleanup):
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, -1, -1)
+            self.stdscr.bkgd(" ", curses.color_pair(1))
+        except curses.error:
+            pass
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        # Read escape sequences ourselves. macOS ships an old ncurses that cannot
+        # report wheel-down reliably, while Ghostty emits standard SGR mouse input.
+        self.stdscr.keypad(False)
+        self.input_reader = InputReader(self.stdscr)
+        cleanup.callback(self.input_reader.clear)
+        self.frame_stack=ExitStack()
+        if self.writes:cleanup.callback(self.writes.close)
+        clear_terminal_graphics()
+        self.stdscr.clearok(True)
+
+    def start_readers(self, cleanup):
+        if self.checkpoints:
+            cleanup.callback(self.checkpoints.close)
+        self.inline_image = InlineImage()
+        cleanup.callback(self.inline_image.clear)
+        self.reader_layout = ReaderLayout(worker_factory=BackgroundWorker)
+        cleanup.callback(self.reader_layout.close)
+        self.metadata=None
+        if self.writes and self.queues and self.body_store is not None and self.body_store.readonly_uri:
+            pin=self.writes._pin.pin() if self.writes._pin is not None else None
+            self.metadata=metadata_pages.Pages(self.body_store.readonly_uri,self.queues,deduplicate_items,pin=pin)
+            cleanup.callback(self.metadata.close)
+        self.hide_undo = HideUndo()
+        self.read_all = None  # (scope, frozen receipts, prompt) waiting for a confirming second M.
+        cleanup.callback(self.hide_undo.clear)
+        self.search_results = (queue_search.QueueSearch(extract_text=search_body_text, deduplicate=deduplicate_items,
+                                                      worker_factory=BackgroundWorker) if self.queues else ArchiveSearch())
+        cleanup.callback(self.search_results.close)
+
+    def start_workers(self, cleanup):
+        self.worker = BackgroundWorker(concurrency=3, max_pending=MAX_SOURCE_PENDING)
+        cleanup.callback(self.worker.close)
+        self.comment_worker = BackgroundWorker(max_pending=MAX_COMMENTS_PENDING)
+        cleanup.callback(self.comment_worker.close)
+        self.image_temp = tempfile.TemporaryDirectory(prefix="ghostty-dashboard-")
+        try:
+            self.image_processes = PreviewProcesses()
+            cleanup.callback(self.image_processes.close)
+            self.image_worker = BackgroundWorker(concurrency=2, on_close=self.image_temp.cleanup,
+                                                 max_pending=MAX_IMAGES_PREFETCHED, daemon=False)
+        except BaseException:
+            self.image_temp.cleanup()
+            raise
+        # Once admitted, the final image worker owns directory cleanup: do not
+        # remove staging files while a cancelled preparation still uses them.
+        # Keep those two threads alive through interpreter shutdown so temporary
+        # directory finalizers cannot overtake their cancelled context unwinding.
+        cleanup.callback(self.image_worker.close)
+        cleanup.callback(self.frame_stack.close)  # End a key frame before graphics/worker cleanup can wait.
+
+    def start_refresh(self, cleanup):
+        self.refresh_batch = refresh_batches.Cycle() if self.writes else None
+        if self.refresh_batch is not None:cleanup.callback(self.refresh_batch.clear)
+        staging = refresh_batches.Staging() if self.writes else None
+        self.expired_refreshes = set()
+
+        def stage_refresh(source, state, force):
+            result = refresh_write_source(source, state, force)
+            return staging.store(result) if source['type'] in HISTORY_SOURCE_TYPES else result
+
+        self.refresh = RefreshSchedule(self.sources,fetch=stage_refresh,batch=self.refresh_batch) if self.writes else RefreshSchedule(self.sources)
+        if self.refresh.submit_due(self.worker):
+            self.status = "Refreshing sources in the background; cached content stays available."
+
+    def run(self) -> None:
+        while not self.done:
+            self.frame_stack.close()
+            self.turn()
+
+    def quit(self) -> None:
+        self.done = True
+
+    def turn(self) -> None:
+        frame = self.open_frame()
+        if frame is None:
+            return
+        write_selection, write_changed, health_changed = frame
+        self.poll_services()
+        refreshed, selection, ticket = self.receive_results(write_selection, write_changed)
+        self.receive_images()
+        # Refill on every UI turn, not just idle time: held navigation keys must
+        # not starve sources waiting behind the bounded admission limit.
+        self.submit_refresh_batch()
+        if not self.quitting and self.refresh.submit_due(self.worker) and not self.writes:
+            self.view_revision = -1
+        if refreshed and (self.comment_errors or self.image_errors):
+            self.drop_stale_errors()
+        self.update_views(health_changed)
+        brief_prepared = self.list_items()
+        retained_item = self.select_item(brief_prepared, refreshed, selection, ticket)
+        self.resume_waiting_action()
+        self.check_reader_address(retained_item)
+        self.refresh_author_panel()
+        reader_shown, prefetch_items = self.draw_view(retained_item)
+        preview_failed_now = self.show_preview(reader_shown)
+        self.prefetch_images(prefetch_items)
+        if preview_failed_now:
+            # Show failure/context immediately, even with no key or worker
+            # event pending. The error ledger prevents a repeated render loop.
+            return
+        self.frame_stack.close()  # No pinned read may survive an input/prompt/media wait.
+        if self.writes and self.writes.deferred and self.pending_key is not None:
+            self.writes.wait(.001)
+            return  # Keep the lookahead packet intact until the frozen action is admitted.
+        key, click_view = self.wait_for_key()
+        if key != -1:
+            self.handle_key(key, click_view)
+
+    # --- Saved changes and the pinned cache
+
+    def capture_input_target(self):
         # A loading frame has no item to freeze. Preserve a pending selection
         # bookmark when one exists; otherwise bind the unknown ordinal to its
         # data epoch and requested view, never to an empty placeholder target.
-        target=rendered_item or (metadata_anchor[1] if metadata_anchor is not None else {})
-        if target:return input_target(sources[source_selected]['id'],target),None
-        mark=metadata_pages.row_epoch(writes.state.queue.mark) if writes.state is not None else None
-        return None,(mark,sources[source_selected]['id'],
-                     item_selected,include_filtered,search_query)
+        target=self.rendered_item or (self.metadata_anchor[1] if self.metadata_anchor is not None else {})
+        if target:return self.input_target(self.sources[self.source_selected]['id'],target),None
+        mark=metadata_pages.row_epoch(self.writes.state.queue.mark) if self.writes.state is not None else None
+        return None,(mark,self.sources[self.source_selected]['id'],
+                     self.item_selected,self.include_filtered,self.search_query)
 
-    def flush_metadata_read(destination=None):
-        nonlocal metadata_read,pending_read_selection,status
-        if metadata_read is None:return True
-        identity,command=metadata_read
-        if writes.automatic_read(command):
-            if destination is not None and identity==source['id']:
-                pending_read_selection=identity,item_selected,destination
-            metadata_read=None
+    def flush_metadata_read(self, destination=None):
+        if self.metadata_read is None:return True
+        identity,command=self.metadata_read
+        if self.writes.automatic_read(command):
+            if destination is not None and identity==self.source['id']:
+                self.pending_read_selection=identity,self.item_selected,destination
+            self.metadata_read=None
             return True
-        if writes.fatal:
-            metadata_read=None
-            status='Read receipt not saved. Restart the dashboard.'
+        if self.writes.fatal:
+            self.metadata_read=None
+            self.status='Read receipt not saved. Restart the dashboard.'
         return False
 
-    def input_target(source_id,current):
+    def input_target(self, source_id, current):
         return (source_id,current.get('_source_id'),current.get('_item_id'),
                 item_body_key(current),note_review_digest(current))
 
-    def input_view():
-        return (queues.order_generation,queues.clock_generation,include_filtered,
-                source_selected,item_selected,preview_scroll,preview_mode,reader_action,focus,
-                sources_top,items_top,stdscr.getmaxyx())
+    def input_view(self):
+        return (self.queues.order_generation,self.queues.clock_generation,self.include_filtered,
+                self.source_selected,self.item_selected,self.preview_scroll,self.preview_mode,self.reader_action,self.focus,
+                self.sources_top,self.items_top,self.stdscr.getmaxyx())
 
-    def pending_action(command):
-        nonlocal status
-        if writes.submit(command,defer=True):
-            status='Writing changes… navigation remains available.'
+    def pending_action(self, command):
+        if self.writes.submit(command,defer=True):
+            self.status='Writing changes… navigation remains available.'
             return True
-        status=writes.message or 'An item action is pending. Wait, then retry.'
+        self.status=self.writes.message or 'An item action is pending. Wait, then retry.'
         return False
 
-    def receive_writes():
-        nonlocal status, selection_to_restore, preview_mode, preview_scroll, reader_action, quitting
-        for event in writes.poll():
+    def receive_writes(self):
+        for event in self.writes.poll():
             command,effect=event.command,event.effect
             if isinstance(command,cache_jobs.RefreshBatch):
                 completed=effect.refreshes if effect is not None else tuple(
                     cache_jobs.Effect('failure',part.source_id,error=event.message or 'Refresh not saved; cached items retained.')
                     for part in command.commands)
-                for part in completed:refresh.finished(part.source_id,part.error)
-                refresh_batch.clear()
+                for part in completed:self.refresh.finished(part.source_id,part.error)
+                self.refresh_batch.clear()
                 if len(completed)==1:
                     part=completed[0]
-                    title=sources_by_id[part.source_id]['title']
-                    status=(f'{title} refresh failed: {part.error}' if part.error else
+                    title=self.sources_by_id[part.source_id]['title']
+                    self.status=(f'{title} refresh failed: {part.error}' if part.error else
                             f'Refreshed {title}: {part.count} items.' if part.changed else
                             f'Checked {title}: unchanged; cached items retained.')
-                else:status=refresh_batches.summary(completed)
+                else:self.status=refresh_batches.summary(completed)
             elif isinstance(command,(cache_jobs.Refresh,cache_jobs.Failure)):
                 failure=effect.error if effect else event.message
-                refresh.finished(command.source_id,failure)
-                title=sources_by_id[command.source_id]['title']
+                self.refresh.finished(command.source_id,failure)
+                title=self.sources_by_id[command.source_id]['title']
                 if failure:
-                    status=f"{title} refresh failed: {failure}"
+                    self.status=f"{title} refresh failed: {failure}"
                 elif event.accepted:
-                    status=f"Refreshed {title}: {effect.count} items."
+                    self.status=f"Refreshed {title}: {effect.count} items."
                 else:
-                    status=f"Checked {title}: unchanged; cached items retained."
+                    self.status=f"Checked {title}: unchanged; cached items retained."
             elif isinstance(command,flag_writes.FlagWrite):
-                if event.accepted and effect and effect.targets:hide_undo.remember(effect.targets)
+                if event.accepted and effect and effect.targets:self.hide_undo.remember(effect.targets)
                 if event.message and not (event.accepted and command.flag=='read' and
-                        focus=='preview' and reader_action>=0 and not quitting):
-                    status=event.message
+                        self.focus=='preview' and self.reader_action>=0 and not self.quitting):
+                    self.status=event.message
             elif isinstance(command,cache_jobs.ReadAll):
-                if event.accepted and effect:hide_undo.remember(effect.targets,'read')
-                status=event.message
+                if event.accepted and effect:self.hide_undo.remember(effect.targets,'read')
+                self.status=event.message
             elif isinstance(command,cache_jobs.Undo):
                 if event.accepted or effect is not None:
-                    if hide_undo.targets==command.targets:hide_undo.clear()
+                    if self.hide_undo.targets==command.targets:self.hide_undo.clear()
                     if effect and effect.targets:
-                        selection_to_restore=dict(zip(('_source_id','_item_id'),effect.targets[0]))
-                    if command.flag=='hidden':preview_mode,preview_scroll,reader_action='post',0,-1
-                if event.message:status=event.message
+                        self.selection_to_restore=dict(zip(('_source_id','_item_id'),effect.targets[0]))
+                    if command.flag=='hidden':self.preview_mode,self.preview_scroll,self.reader_action='post',0,-1
+                if event.message:self.status=event.message
             elif isinstance(command,cache_jobs.Author):
-                if event.accepted and author_panel is not None and author_panel.source_id==command.source_id:
-                    selection_to_restore=author_panel.original_item
+                if event.accepted and self.author_panel is not None and self.author_panel.source_id==command.source_id:
+                    self.selection_to_restore=self.author_panel.original_item
                 if event.message:
-                    status=event.message if event.accepted else 'Author filter not saved. '+event.message
+                    self.status=event.message if event.accepted else 'Author filter not saved. '+event.message
             if event.user and (not event.accepted and not isinstance(command,cache_jobs.Undo)):
-                quitting=False  # Show rejection/failure; a subsequent q may exit.
-        if writes.user_pending:
-            if quitting:status='Finishing saved changes before exit…'
-            elif focus!='preview' or reader_action<0:status='Writing changes… navigation remains available.'
+                self.quitting=False  # Show rejection/failure; a subsequent q may exit.
+        if self.writes.user_pending:
+            if self.quitting:self.status='Finishing saved changes before exit…'
+            elif self.focus!='preview' or self.reader_action<0:self.status='Writing changes… navigation remains available.'
 
-    def refresh_failure(identity, message):
-        target = sources_by_id[identity]
+    def refresh_failure(self, identity, message):
+        target = self.sources_by_id[identity]
         attempt_key = ''
         if target['type'] in REMOTE_SOURCE_TYPES:
             try:attempt_key = source_request_key(target)
             except (ValueError,TypeError):pass
         return cache_jobs.Failure(identity, message[:MAX_ERROR_LENGTH], attempt_key)
 
-    def collect_refresh_result(result):
+    def collect_refresh_result(self, result):
         identity=result.key[1]
-        if identity in expired_refreshes:
-            expired_refreshes.discard(identity)
+        if identity in self.expired_refreshes:
+            self.expired_refreshes.discard(identity)
             if isinstance(result.value, cache_jobs.StagedRefresh):
                 result.value.close()
             return
-        if identity not in refresh_batch.members or quitting:return
-        refresh.writing.add(identity)
+        if identity not in self.refresh_batch.members or self.quitting:return
+        self.refresh.writing.add(identity)
         command=result.value
         if (result.error or not isinstance(command,(cache_jobs.Refresh,cache_jobs.StagedRefresh,cache_jobs.Failure))
                 or command.source_id!=identity):
-            command=refresh_failure(identity, result.error or 'Invalid refresh snapshot; r Reload.')
-        refresh_batch.add(command)
+            command=self.refresh_failure(identity, result.error or 'Invalid refresh snapshot; r Reload.')
+        self.refresh_batch.add(command)
 
-    def submit_refresh_batch():
-        if refresh_batch is None or quitting:
+    def submit_refresh_batch(self):
+        if self.refresh_batch is None or self.quitting:
             return
-        if refresh_batch.expired():
-            pending=refresh.pending(worker)
-            for identity in refresh_batch.missing():
+        if self.refresh_batch.expired():
+            pending=self.refresh.pending(self.worker)
+            for identity in self.refresh_batch.missing():
                 if ('refresh',identity) in pending:
-                    expired_refreshes.add(identity)
-                refresh.writing.add(identity)
-                refresh_batch.add(refresh_failure(identity, 'Refresh deadline reached; cached items retained. r Retry.'))
-        if refresh_batch.ready and writes.submit(refresh_batch.packet(),user=False):
-            refresh_batch.submitted()
+                    self.expired_refreshes.add(identity)
+                self.refresh.writing.add(identity)
+                self.refresh_batch.add(self.refresh_failure(identity, 'Refresh deadline reached; cached items retained. r Retry.'))
+        if self.refresh_batch.ready and self.writes.submit(self.refresh_batch.packet(),user=False):
+            self.refresh_batch.submitted()
 
-    def flag_failure(error):
-        nonlocal status
-        status = "Item state not saved. " + cache_error_message(
-            error, retry="Retry the item action after fixing the cache.")
-
-    def rejected_flag():
-        nonlocal status, view_revision
-        if queues:
-            queues.invalidate()
-        else:
-            grouped = item.get('_group_items')
-            members = grouped if isinstance(grouped, list) else [item]
-            identities = {member.get('_source_id', source['id']) for member in members}
-            for candidate in sources:
-                if candidate.get('type') != 'combined' and candidate['id'] in identities:
-                    candidate['_items'] = cached_items(connection, candidate['id'], body_store=body_store)
-        search_results.clear()
-        reader_layout.clear()
-        view_revision = -1
-        status = "Item changed or disappeared. Reselect it and retry."
-
-    def leave_item(previous_index: int, next_index: int) -> int:
-        nonlocal read_revision, pending_read_selection, selection_to_restore, pending_target,metadata_read,metadata_origin,metadata_anchor
-        if metadata is not None and metadata_loading and previous_index!=next_index:
-            if metadata_anchor is not None:
-                metadata_anchor=metadata_anchor[0],metadata_anchor[1],metadata_anchor[2]+next_index-previous_index
-            if metadata_origin is not None and metadata_origin[:2]==(source['id'],previous_index):
-                origin,readable=metadata_origin[2:]
-                if readable and origin.get('_read')!='1' and metadata_read is None:
-                    metadata_read=source['id'],flag_writes.freeze(source['id'],origin,'read',True,item_id)
-            metadata_origin=None
-            return next_index
-        if not reader_layout.readable:
-            return next_index  # A loading/error placeholder is not a read receipt.
-        read_requested = bool(item and item.get('_read') != '1' and item.get('_kind') != 'health'
-                              and previous_index != next_index)
-        if writes:
-            if not read_requested:return next_index
-            destination=(items.cached_item(next_index) if metadata is not None and metadata.supported(items)
-                         else items[next_index] if 0<=next_index<len(items) else None)
-            command=flag_writes.freeze(source['id'],item,'read',True,item_id)
-            if metadata is not None and destination is None and 0<=next_index<len(items):
-                metadata_read=source['id'],command
-                metadata_origin=None
-                return next_index
-            if writes.automatic_read(command) and destination is not None:
-                pending_read_selection=source['id'],next_index,destination
-                if pending_key is not None:pending_target=input_target(source['id'],destination)
-            return next_index
-        snapshot = queues.flag_snapshot(item) if queues and read_requested else None
-        destination = items.cached_item(next_index) if snapshot is not None and isinstance(items, queue_store.QueueRows) else None
-        try:
-            next_index = mark_item_read_on_leave(connection, source, item, previous_index, next_index)
-            if read_requested and item.get('_read') != '1':
-                rejected_flag()
-                if destination is not None:
-                    selection_to_restore = destination
-                return next_index
-        except (sqlite3.Error, OSError) as error:
-            flag_failure(error)
-            return next_index
-        # SQLite counts rolled-back updates too. Only the post-commit UI flag
-        # published by set_item_flag is a successful read receipt.
-        if read_requested and item.get('_read') == '1':
-            read_revision = connection.total_changes
-            if queues:
-                queues.flags_changed(snapshot, flag='read')
-                search_results.flags_changed(item, 'read', True)
-            if destination is not None:
-                # Auto-read can invalidate Unread before a ready refresh is
-                # consumed. Keep only the already-cached requested destination;
-                # never load another page just to create this one-turn bookmark.
-                pending_read_selection = source['id'], next_index, destination
-        return next_index
-
-    def change_flag(flag, value):
-        nonlocal status
-        if writes:
-            pending_action(flag_writes.freeze(source['id'],item,flag,value,item_id))
-            return False  # The confirmed receipt, not admission, publishes success.
-        snapshot = queues.flag_snapshot(item) if queues else None
-        try:
-            hidden_targets = hide_undo.capture(connection, source['id'], item, item_id) if flag == 'hidden' and value else ()
-            if set_item_flag(connection, source['id'], item, flag, value) is False:
-                rejected_flag()
-                return False
-        except (sqlite3.Error, OSError) as error:
-            flag_failure(error)
-            return False
-        hide_undo.remember(hidden_targets)
-        if queues:
-            queues.flags_changed(snapshot, flag=flag)
-            search_results.flags_changed(item, flag, value)
-        return True
-
-    def navigate(delta):
-        nonlocal sources_top, items_top
-        if focus == 'sources':
-            sources_top = None
-        elif focus == 'items':
-            items_top = None
-        if focus == 'sources' and sidebar:
-            selected = sidebar.move(source_selected, delta)
-            return (selected, 0, 0) if selected != source_selected else (source_selected, item_selected, preview_scroll)
-        return move_vertical(focus, source_selected, item_selected, preview_scroll,
-                             delta, len(sources), len(items), max_scroll)
-
-    while True:
-        frame_stack.close()
+    def open_frame(self):
+        """Pin the cache: (selection to keep, rows changed, health changed)."""
         write_selection={}
-        write_changed=False
-        if writes:
-            receive_writes()
-            writes.want(include_filtered,time.time()-86400)
-            active_frame=frame_stack.enter_context(writes.frame())
-            if not active_frame.ready:
-                frame_stack.close()
-                if writes.fatal:
-                    # An obsolete buffered key must not prevent reading q after
-                    # the writer stops. No mutation can be retried in this state.
-                    pending_key=pending_target=pending_location=pending_click_view=None
-                if quitting and not writes.pending:return
-                height,width=stdscr.getmaxyx()
-                if not rendered_source_id:stdscr.erase()
-                waiting=writes.message or ('Finishing saved changes before exit…' if quitting else
-                    'Writing changes…' if writes.user_pending else 'Updating cached views… q Quit')
-                if height > 0 and width > 1:
-                    stdscr.addnstr(max(0,height-2),0,waiting.ljust(width-1),width-1,curses.A_DIM)
-                stdscr.refresh()
-                # Before the first snapshot, no item action has been accepted.
-                # A buffered navigation key must not hide quit during repair.
-                starting=writes.state is None and not writes.user_pending
-                if pending_key is None or starting:
-                    key=input_reader.read(10)
-                    if key in (ord('q'),27):
-                        if starting or not writes.pending:return
-                        quitting=True
-                    elif key!=-1 and pending_key is None:
-                        pending_key=key
-                        pending_target,pending_location=capture_input_target()
-                        pending_click_view=rendered_view
-                else:writes.wait(.01)
-                continue
-            write_changed=active_frame.changed
-            if write_changed:
-                if rendered_source_id==sources[source_selected]['id']:
-                    write_selection=(pending_read_selection[2] if pending_read_selection and
-                                     pending_read_selection[:2]==(rendered_source_id,item_selected) else rendered_item)
-                view_revision=-1
-                search_results.clear()
-            if quitting and not writes.pending:return
-        if restart_notice is not None:
-            restart_notice.poll()
-        if checkpoints:
-            checkpoints.tick()
-            if checkpoints.notice:
-                for candidate in sources:
-                    if candidate.get('type') != 'combined' and candidate.get('_cache_notice') != checkpoints.notice:
-                        candidate['_cache_notice'] = checkpoints.notice
-                        view_revision = -1  # Rebuild an already-open health view without a data write.
-        results = ready_results or (worker.poll(limit=MAX_SOURCE_RESULTS_PER_TURN) + comment_worker.poll())
-        selected_before_refresh = write_selection
+        if not self.writes:
+            return write_selection, False, False
+        self.receive_writes()
+        self.writes.want(self.include_filtered,time.time()-86400)
+        active_frame=self.frame_stack.enter_context(self.writes.frame())
+        if not active_frame.ready:
+            return self.wait_for_frame()
+        write_changed=active_frame.changed
+        if write_changed:
+            if self.rendered_source_id==self.sources[self.source_selected]['id']:
+                write_selection=(self.pending_read_selection[2] if self.pending_read_selection and
+                                 self.pending_read_selection[:2]==(self.rendered_source_id,self.item_selected) else self.rendered_item)
+            self.view_revision=-1
+            self.search_results.clear()
+        if self.quitting and not self.writes.pending:return self.quit()
+        return write_selection, write_changed, active_frame.health
+
+    def wait_for_frame(self) -> None:
+        """Keep the last screen, and read keys, until the writer has a cache to show."""
+        self.frame_stack.close()
+        if self.writes.fatal:
+            # An obsolete buffered key must not prevent reading q after
+            # the writer stops. No mutation can be retried in this state.
+            self.pending_key=self.pending_target=self.pending_location=self.pending_click_view=None
+        if self.quitting and not self.writes.pending:return self.quit()
+        height,width=self.stdscr.getmaxyx()
+        if not self.rendered_source_id:self.stdscr.erase()
+        waiting=self.writes.message or ('Finishing saved changes before exit…' if self.quitting else
+            'Writing changes…' if self.writes.user_pending else 'Updating cached views… q Quit')
+        if height > 0 and width > 1:
+            self.stdscr.addnstr(max(0,height-2),0,waiting.ljust(width-1),width-1,curses.A_DIM)
+        self.stdscr.refresh()
+        # Before the first snapshot, no item action has been accepted.
+        # A buffered navigation key must not hide quit during repair.
+        starting=self.writes.state is None and not self.writes.user_pending
+        if self.pending_key is None or starting:
+            key=self.input_reader.read(10)
+            if key in (ord('q'),27):
+                if starting or not self.writes.pending:return self.quit()
+                self.quitting=True
+            elif key!=-1 and self.pending_key is None:
+                self.pending_key=key
+                self.pending_target,self.pending_location=self.capture_input_target()
+                self.pending_click_view=self.rendered_view
+        else:self.writes.wait(.01)
+
+    # --- Finished background work
+
+    def poll_services(self):
+        if self.restart_notice is not None:
+            self.restart_notice.poll()
+        if self.checkpoints:
+            self.checkpoints.tick()
+            if self.checkpoints.notice:
+                for candidate in self.sources:
+                    if candidate.get('type') != 'combined' and candidate.get('_cache_notice') != self.checkpoints.notice:
+                        candidate['_cache_notice'] = self.checkpoints.notice
+                        self.view_revision = -1  # Rebuild an already-open health view without a data write.
+
+    def receive_results(self, selected_before_refresh, refreshed):
+        """Apply refreshes and comments: (rows changed, selection to keep, its ticket)."""
+        results = self.ready_results or (self.worker.poll(limit=MAX_SOURCE_RESULTS_PER_TURN) + self.comment_worker.poll())
         selected_ticket = None
-        read_selection, pending_read_selection = pending_read_selection, None
-        if not writes and any(result.key[0] == "refresh" and not result.error for result in results):
+        read_selection, self.pending_read_selection = self.pending_read_selection, None
+        if not self.writes and any(result.key[0] == "refresh" and not result.error for result in results):
             # The last rendered rows are authoritative for selection. Re-running
             # a full-body query here used to block input on every source refresh.
-            if items and sources[source_selected]["id"] == rendered_source_id:
-                if read_selection is not None and read_selection[:2] == (rendered_source_id, item_selected):
+            if self.items and self.sources[self.source_selected]["id"] == self.rendered_source_id:
+                if read_selection is not None and read_selection[:2] == (self.rendered_source_id, self.item_selected):
                     selected_before_refresh = read_selection[2]
                 else:
-                    selected_before_refresh = items[min(item_selected, len(items) - 1)]
-                    if isinstance(items, queue_store.QueueRows):
-                        selected_ticket = items.selection_ticket(min(item_selected, len(items) - 1))
-        read_selection = None
-        refreshed = write_changed
+                    selected_before_refresh = self.items[min(self.item_selected, len(self.items) - 1)]
+                    if isinstance(self.items, queue_store.QueueRows):
+                        selected_ticket = self.items.selection_ticket(min(self.item_selected, len(self.items) - 1))
         for result in results:
             kind, identity = result.key
             if kind == "refresh":
-                target = sources_by_id.get(identity)
-                if not target:
-                    continue
-                if writes:
-                    collect_refresh_result(result)
-                    continue
-                view_revision = -1
-                failure = result.error
-                changed = False
-                counts_snapshot = None
-                if not failure:
-                    try:
-                        if queues and isinstance(result.value, SourceRefresh) and result.value.items is not None:
-                            try:
-                                counts_snapshot = queues.source_snapshot(identity, result.value.items)
-                            except sqlite3.Error:
-                                pass  # A badge-cache miss must not reject a valid source update.
-                        changed = commit_source_refresh(connection, target, result.value)
-                    except (sqlite3.Error, ValueError, TypeError, OSError) as error:
-                        failure = cache_error_message(error)
-                if failure:
-                    attempt_key = ""
-                    if target["type"] in HISTORY_SOURCE_TYPES:
-                        try:
-                            attempt_key = source_request_key(target)
-                        except (ValueError, TypeError):
-                            pass  # Keep invalid SEC contact/config errors readable.
-                    record_refresh_failure(connection, target, failure, attempt_key)
-                    refresh.finished(identity, failure)
-                    status = f"{target['title']} refresh failed: {target['_error']}"
-                else:
-                    update = result.value
-                    refresh.finished(identity, "")
-                    if not changed:
-                        status = f"Checked {target['title']}: unchanged; cached items retained."
-                    else:
-                        if queues:
-                            try:
-                                queues.source_changed(counts_snapshot)
-                            except sqlite3.Error:
-                                # Content is already committed. Recount normally
-                                # below instead of reporting a failed source write.
-                                pass
-                        else:
-                            target["_items"] = cached_items(connection, identity, body_store=body_store)
-                        status = f"Refreshed {target['title']}: {len(update.items)} items."
-                    refreshed = True
-                    del update
-                    load_source_state(connection, target)
-                counts_snapshot = None
-                if queues:
-                    queues.acknowledge_health()
+                refreshed = self.finish_refresh(identity, result) or refreshed
             elif kind == "comments":
-                if result.error:
-                    remember_error(comment_errors, identity, result.error)
-                    status = f"Comments unavailable: {comment_errors[identity]}"
-                else:
-                    comments_cache[identity] = result.value if isinstance(result.value, list) else []
-                    comments_cache.move_to_end(identity)
-                    while len(comments_cache) > MAX_COMMENTS_CACHED:
-                        comments_cache.popitem(last=False)
-                    status = f"Loaded {len(comments_cache[identity])} comments."
+                self.finish_comments(identity, result)
         results.clear()
-        ready_results = []
-        for result in ready_image_results or image_worker.poll():
+        self.ready_results = []
+        return refreshed, selected_before_refresh, selected_ticket
+
+    def finish_refresh(self, identity, result) -> bool:
+        target = self.sources_by_id.get(identity)
+        if not target:
+            return False
+        if self.writes:
+            self.collect_refresh_result(result)
+            return False
+        self.view_revision = -1
+        failure = result.error
+        changed = False
+        counts_snapshot = None
+        if not failure:
+            try:
+                if self.queues and isinstance(result.value, SourceRefresh) and result.value.items is not None:
+                    try:
+                        counts_snapshot = self.queues.source_snapshot(identity, result.value.items)
+                    except sqlite3.Error:
+                        pass  # A badge-cache miss must not reject a valid source update.
+                changed = commit_source_refresh(self.connection, target, result.value)
+            except (sqlite3.Error, ValueError, TypeError, OSError) as error:
+                failure = cache_error_message(error)
+        if failure:
+            attempt_key = ""
+            if target["type"] in HISTORY_SOURCE_TYPES:
+                try:
+                    attempt_key = source_request_key(target)
+                except (ValueError, TypeError):
+                    pass  # Keep invalid SEC contact/config errors readable.
+            record_refresh_failure(self.connection, target, failure, attempt_key)
+            self.refresh.finished(identity, failure)
+            self.status = f"{target['title']} refresh failed: {target['_error']}"
+        else:
+            update = result.value
+            self.refresh.finished(identity, "")
+            if not changed:
+                self.status = f"Checked {target['title']}: unchanged; cached items retained."
+            else:
+                if self.queues:
+                    try:
+                        self.queues.source_changed(counts_snapshot)
+                    except sqlite3.Error:
+                        # Content is already committed. Recount normally
+                        # below instead of reporting a failed source write.
+                        pass
+                else:
+                    target["_items"] = cached_items(self.connection, identity, body_store=self.body_store)
+                self.status = f"Refreshed {target['title']}: {len(update.items)} items."
+            del update
+            load_source_state(self.connection, target)
+        if self.queues:
+            self.queues.acknowledge_health()
+        return not failure
+
+    def finish_comments(self, identity, result):
+        if result.error:
+            remember_error(self.comment_errors, identity, result.error)
+            self.status = f"Comments unavailable: {self.comment_errors[identity]}"
+        else:
+            self.comments_cache[identity] = result.value if isinstance(result.value, list) else []
+            self.comments_cache.move_to_end(identity)
+            while len(self.comments_cache) > MAX_COMMENTS_CACHED:
+                self.comments_cache.popitem(last=False)
+            self.status = f"Loaded {len(self.comments_cache[identity])} comments."
+
+    def receive_images(self):
+        for result in self.ready_image_results or self.image_worker.poll():
             _, identity = result.key
             if result.error.startswith("PreviewCancelled:"):
                 continue
             if result.error or not isinstance(result.value, str):
-                remember_error(image_errors, identity, result.error or "image download failed")
+                remember_error(self.image_errors, identity, result.error or "image download failed")
             else:
                 try:
-                    image_cache.put(identity, result.value, protected_path=inline_image.key[0] if inline_image.key else None)
+                    self.image_cache.put(identity, result.value, protected_path=self.inline_image.key[0] if self.inline_image.key else None)
                 except (OSError, ValueError) as error:
-                    remember_error(image_errors, identity, str(error))
-        result = None
-        ready_image_results = []
-        # Refill on every UI turn, not just idle time: held navigation keys must
-        # not starve sources waiting behind the bounded admission limit.
-        submit_refresh_batch()
-        if not quitting and refresh.submit_due(worker) and not writes:
-            view_revision = -1
-        if refreshed and (comment_errors or image_errors):
-            if queues:
-                live_images, live_posts = queues.live_errors(image_errors, comment_errors)
+                    remember_error(self.image_errors, identity, str(error))
+        self.ready_image_results = []
+
+    def drop_stale_errors(self):
+        if self.queues:
+            live_images, live_posts = self.queues.live_errors(self.image_errors, self.comment_errors)
+        else:
+            live_images = {
+                url for candidate in self.sources if candidate.get("type") != "combined"
+                for row in candidate.get("_items", []) for url in item_images(row)
+            }
+            live_posts = {
+                row.get("_reddit_id", "") for candidate in self.sources if candidate.get("type") != "combined"
+                for row in candidate.get("_items", [])
+            }
+        for errors, live in ((self.image_errors, live_images), (self.comment_errors, live_posts)):
+            for identity in list(errors):
+                if identity not in live:
+                    del errors[identity]
+
+    # --- The current view
+
+    def update_views(self, health_changed):
+        clock_due = time.monotonic() >= self.next_view_update
+        if self.view_revision >= 0 and self.read_revision == self.connection.total_changes and not clock_due:
+            if not self.queues:
+                refresh_read_views(self.sources)
             else:
-                live_images = {
-                    url for candidate in sources if candidate.get("type") != "combined"
-                    for row in candidate.get("_items", []) for url in item_images(row)
-                }
-                live_posts = {
-                    row.get("_reddit_id", "") for candidate in sources if candidate.get("type") != "combined"
-                    for row in candidate.get("_items", [])
-                }
-            for errors, live in ((image_errors, live_images), (comment_errors, live_posts)):
-                for identity in list(errors):
-                    if identity not in live:
-                        del errors[identity]
-            del live_images, live_posts, errors, live
-        clock_due = time.monotonic() >= next_view_update
-        if view_revision >= 0 and read_revision == connection.total_changes and not clock_due:
-            if not queues:
-                refresh_read_views(sources)
+                self.queues.counts()
+            self.view_revision = self.connection.total_changes
+        elif self.connection.total_changes != self.view_revision or clock_due:
+            if self.queues:
+                if clock_due and not self.writes:
+                    self.queues.tick()
+                self.queues.counts()
+                if not self.writes or health_changed or clock_due:
+                    health = next(candidate for candidate in self.sources if candidate.get('view') == 'health')
+                    health['_items'] = view_items('health', self.sources)
             else:
-                queues.counts()
-            view_revision = connection.total_changes
-        elif connection.total_changes != view_revision or clock_due:
-            if queues:
-                if clock_due and not writes:
-                    queues.tick()
-                queues.counts()
-                if not writes or active_frame.health or clock_due:
-                    health = next(candidate for candidate in sources if candidate.get('view') == 'health')
-                    health['_items'] = view_items('health', sources)
-            else:
-                for candidate in sources:
+                for candidate in self.sources:
                     if candidate.get("type") != "combined":
                         apply_source_filters(candidate)
-                        candidate["_display_items"] = deduplicate_items(search_items(candidate.get("_items", []), "", include_filtered))
-                for candidate in sources:
+                        candidate["_display_items"] = deduplicate_items(search_items(candidate.get("_items", []), "", self.include_filtered))
+                for candidate in self.sources:
                     if candidate.get("type") == "combined":
-                        candidate["_items"] = view_items(candidate.get("view", "today"), sources, include_filtered=include_filtered)
-            view_revision, next_view_update = connection.total_changes, time.monotonic() + 60
-        read_revision = None
-        source = sources[source_selected]
-        if source["id"] != search_source_id:
-            search_query, search_source_id = "", source["id"]
-            items_top = None
+                        candidate["_items"] = view_items(candidate.get("view", "today"), self.sources, include_filtered=self.include_filtered)
+            self.view_revision, self.next_view_update = self.connection.total_changes, time.monotonic() + 60
+        self.read_revision = None
+
+    def list_items(self):
+        """Choose the listed rows. Returns the brief's page, if the brief is open."""
+        self.source = self.sources[self.source_selected]
+        if self.source["id"] != self.search_source_id:
+            self.search_query, self.search_source_id = "", self.source["id"]
+            self.items_top = None
         brief_prepared = None
-        if source.get('view') == brief.VIEW:
-            if metadata is not None:
-                shortlist,brief_prepared=metadata.ensure_brief(writes.state.queue,item_selected)
-            elif queues:
-                shortlist=queues.brief_items(time.time())
+        if self.source.get('view') == brief.VIEW:
+            if self.metadata is not None:
+                shortlist,brief_prepared=self.metadata.ensure_brief(self.writes.state.queue,self.item_selected)
+            elif self.queues:
+                shortlist=self.queues.brief_items(time.time())
             else:
-                shortlist=source['_items']
-            terms=search_query.casefold().split()
-            items=[row for row in shortlist if all(term in row.get('title','').casefold() for term in terms)]
-            if search_results.key is not None:search_results.clear()
-        elif source.get("type") != "combined" and not search_query:
-            if search_results.key is not None:
-                search_results.clear()
-            items = source.get("_display_items", [])
+                shortlist=self.source['_items']
+            terms=self.search_query.casefold().split()
+            self.items=[row for row in shortlist if all(term in row.get('title','').casefold() for term in terms)]
+            if self.search_results.key is not None:self.search_results.clear()
+        elif self.source.get("type") != "combined" and not self.search_query:
+            if self.search_results.key is not None:
+                self.search_results.clear()
+            self.items = self.source.get("_display_items", [])
         else:
-            searchable = source.get('_display_items', []) if queues and source.get('type') != 'combined' else source.get('_items', [])
-            items = search_results.update(searchable, search_query, include_filtered, scope=source["id"])
-            if source.get("type") != "combined" and not queues:
-                items = deduplicate_items(items)
-        if metadata_anchor is not None and metadata_anchor[0]!=source['id']:
-            metadata_anchor=None
-        if metadata_origin is not None and metadata_origin[0]!=source['id']:
-            metadata_origin=None
-        if metadata_read is not None and metadata_read[0]!=source['id']:
-            flush_metadata_read()
-        previous_selection = selection_to_restore or (selected_before_refresh if refreshed else None)
-        metadata_loading,metadata_error=False,''
-        prepared=None
+            searchable = self.source.get('_display_items', []) if self.queues and self.source.get('type') != 'combined' else self.source.get('_items', [])
+            self.items = self.search_results.update(searchable, self.search_query, self.include_filtered, scope=self.source["id"])
+            if self.source.get("type") != "combined" and not self.queues:
+                self.items = deduplicate_items(self.items)
+        return brief_prepared
+
+    def select_item(self, brief_prepared, refreshed, selected_before_refresh, selected_ticket):
+        """Find the selected post again. Returns the one to keep open while its list loads."""
+        if self.metadata_anchor is not None and self.metadata_anchor[0]!=self.source['id']:
+            self.metadata_anchor=None
+        if self.metadata_origin is not None and self.metadata_origin[0]!=self.source['id']:
+            self.metadata_origin=None
+        if self.metadata_read is not None and self.metadata_read[0]!=self.source['id']:
+            self.flush_metadata_read()
+        previous_selection = self.selection_to_restore or (selected_before_refresh if refreshed else None)
+        self.metadata_loading,self.metadata_error=False,''
+        self.prepared=None
         if brief_prepared is None or brief_prepared.ready:
-            item_selected=min(item_selected,max(0,len(items)-1))
-        metadata_requested_index=item_selected
+            self.item_selected=min(self.item_selected,max(0,len(self.items)-1))
+        self.metadata_requested_index=self.item_selected
         if brief_prepared is not None and not brief_prepared.ready:
-            prepared=brief_prepared
-            metadata_loading,metadata_error=True,prepared.error
-            if previous_selection and metadata_anchor is None:
-                metadata_anchor=source['id'],previous_selection,0
-        elif metadata is not None and metadata.supported(items) and not search_results.pending:
-            if previous_selection and metadata_anchor is None:
-                metadata_anchor=source['id'],previous_selection,0
-            prepared=metadata.ensure(items,item_selected,max(1,stdscr.getmaxyx()[0]-4),writes.state.queue,
-                previous=metadata_anchor[1] if metadata_anchor else None,
+            self.prepared=brief_prepared
+            self.metadata_loading,self.metadata_error=True,self.prepared.error
+            if previous_selection and self.metadata_anchor is None:
+                self.metadata_anchor=self.source['id'],previous_selection,0
+        elif self.metadata is not None and self.metadata.supported(self.items) and not self.search_results.pending:
+            if previous_selection and self.metadata_anchor is None:
+                self.metadata_anchor=self.source['id'],previous_selection,0
+            self.prepared=self.metadata.ensure(self.items,self.item_selected,max(1,self.stdscr.getmaxyx()[0]-4),self.writes.state.queue,
+                previous=self.metadata_anchor[1] if self.metadata_anchor else None,
                 ticket=selected_ticket if previous_selection is selected_before_refresh else None,
-                shift=metadata_anchor[2] if metadata_anchor else 0,
-                prefetch=MAX_IMAGES_PREFETCHED, top=items_top)
-            metadata_loading,metadata_error=not prepared.ready,prepared.error
-            if prepared.ready:
-                item_selected=prepared.selected
-                metadata_anchor=None
-            selection_to_restore=None
+                shift=self.metadata_anchor[2] if self.metadata_anchor else 0,
+                prefetch=MAX_IMAGES_PREFETCHED, top=self.items_top)
+            self.metadata_loading,self.metadata_error=not self.prepared.ready,self.prepared.error
+            if self.prepared.ready:
+                self.item_selected=self.prepared.selected
+                self.metadata_anchor=None
+            self.selection_to_restore=None
         elif previous_selection:
-            preserved_index = selected_item_index(items, previous_selection, hint=item_selected,
+            preserved_index = selected_item_index(self.items, previous_selection, hint=self.item_selected,
                 ticket=selected_ticket if previous_selection is selected_before_refresh else None)
             if preserved_index is not None:
-                item_selected = preserved_index
+                self.item_selected = preserved_index
             else:
-                preview_scroll, reader_action = 0, -1
+                self.preview_scroll, self.reader_action = 0, -1
         if brief_prepared is not None and brief_prepared.ready:
-            prepared=brief_prepared
-            if metadata_anchor is not None:
-                preserved=selected_item_index(items,metadata_anchor[1],hint=item_selected)
-                if preserved is not None:item_selected=preserved
-                metadata_anchor=None
-        if metadata is None or not metadata.supported(items) or search_results.pending:
-            if metadata is not None and brief_prepared is None:metadata.cancel()
-            selection_to_restore = previous_selection if search_results.pending else None
-        previous_selection, selected_before_refresh = None, {}
-        if not metadata_loading or brief_prepared is None:
-            item_selected = min(item_selected, max(0, len(items) - 1))
+            self.prepared=brief_prepared
+            if self.metadata_anchor is not None:
+                preserved=selected_item_index(self.items,self.metadata_anchor[1],hint=self.item_selected)
+                if preserved is not None:self.item_selected=preserved
+                self.metadata_anchor=None
+        if self.metadata is None or not self.metadata.supported(self.items) or self.search_results.pending:
+            if self.metadata is not None and brief_prepared is None:self.metadata.cancel()
+            self.selection_to_restore = previous_selection if self.search_results.pending else None
+        if not self.metadata_loading or brief_prepared is None:
+            self.item_selected = min(self.item_selected, max(0, len(self.items) - 1))
         # A cold viewport may be far from an already verified selection.
         # Keep its reader open while the visible list metadata loads.
-        retained_item = (items.cached_item(item_selected) if metadata_loading and items_top is not None
-                         and metadata is not None and metadata.supported(items) and metadata_anchor is None else None)
-        item = items[item_selected] if items and not metadata_loading else retained_item or {}
-        if metadata_action is not None and (metadata_error or prepared is None or
-                metadata_action[1]!=(prepared.key,source['id'],metadata_requested_index,focus,preview_mode,reader_action)):
-            metadata_action=None
-            metadata_quit=False
-            status='Item changed or is unavailable. The waiting action was not applied; review it and retry.'
-        if not metadata_loading and metadata_action is not None and pending_key is None:
-            pending_key,_,pending_target=metadata_action
-            metadata_action=None
-        elif metadata_quit and metadata_action is None and pending_key is None:
-            pending_key=ord('q')
-            metadata_quit=False
-        if metadata_loading:
-            known=metadata_anchor[1] if metadata_anchor is not None and metadata_anchor[2]==0 else {}
-            previous=metadata_origin[2] if metadata_origin is not None else {}
+        retained_item = (self.items.cached_item(self.item_selected) if self.metadata_loading and self.items_top is not None
+                         and self.metadata is not None and self.metadata.supported(self.items) and self.metadata_anchor is None else None)
+        self.item = self.items[self.item_selected] if self.items and not self.metadata_loading else retained_item or {}
+        return retained_item
+
+    def resume_waiting_action(self):
+        if self.metadata_action is not None and (self.metadata_error or self.prepared is None or
+                self.metadata_action[1]!=(self.prepared.key,self.source['id'],self.metadata_requested_index,self.focus,self.preview_mode,self.reader_action)):
+            self.metadata_action=None
+            self.metadata_quit=False
+            self.status='Item changed or is unavailable. The waiting action was not applied; review it and retry.'
+        if not self.metadata_loading and self.metadata_action is not None and self.pending_key is None:
+            self.pending_key,_,self.pending_target=self.metadata_action
+            self.metadata_action=None
+        elif self.metadata_quit and self.metadata_action is None and self.pending_key is None:
+            self.pending_key=ord('q')
+            self.metadata_quit=False
+
+    def check_reader_address(self, retained_item):
+        if self.metadata_loading:
+            known=self.metadata_anchor[1] if self.metadata_anchor is not None and self.metadata_anchor[2]==0 else {}
+            previous=self.metadata_origin[2] if self.metadata_origin is not None else {}
             # Hide unverified content, but do not cancel preparation of the
             # exact same body merely because its flags/header are reloading.
             # Fresh metadata must verify this address before it can reappear.
-            if not retained_item and (not known or input_target(source['id'],known)!=input_target(source['id'],previous)):
-                reader_layout.clear()
-        elif metadata_read is not None:
-            flush_metadata_read(item if item else None)
-        if writes:
-            before=(rendered_item or (metadata_origin[2] if metadata_origin is not None else {})).get('_body_ref')
-            after=item.get('_body_ref')
+            if not retained_item and (not known or self.input_target(self.source['id'],known)!=self.input_target(self.source['id'],previous)):
+                self.reader_layout.clear()
+        elif self.metadata_read is not None:
+            self.flush_metadata_read(self.item if self.item else None)
+        if self.writes:
+            before=(self.rendered_item or (self.metadata_origin[2] if self.metadata_origin is not None else {})).get('_body_ref')
+            after=self.item.get('_body_ref')
             if (isinstance(before,BodyReference) and isinstance(after,BodyReference) and
                     before.store is after.store and (before.source_id,before.item_id,before.digest)==
                     (after.source_id,after.item_id,after.digest)):
                 # The pinned epoch has verified this row again. Keep only the
                 # active reader's identical address; changed IDs/digests must
                 # still cancel/reformat. No historical body/layout cache grows.
-                item['_body_ref']=before
-        if author_panel is not None:
-            try:
-                if writes:
-                    author_panel.refresh(connection,sources_by_id[author_panel.source_id],revision=queues.generation)
-                else:
-                    author_panel.refresh(connection,sources_by_id[author_panel.source_id])
-            except (sqlite3.Error, OSError, ValueError):
-                author_panel.error = 'Author controls unavailable. Esc returns; reopen after fixing the cache.'
-                author_panel.choices = []
+                self.item['_body_ref']=before
+
+    def refresh_author_panel(self):
+        if self.author_panel is None:
+            return
+        try:
+            if self.writes:
+                self.author_panel.refresh(self.connection,self.sources_by_id[self.author_panel.source_id],revision=self.queues.generation)
+            else:
+                self.author_panel.refresh(self.connection,self.sources_by_id[self.author_panel.source_id])
+        except (sqlite3.Error, OSError, ValueError):
+            self.author_panel.error = 'Author controls unavailable. Esc returns; reopen after fixing the cache.'
+            self.author_panel.choices = []
+
+    # --- Drawing
+
+    def draw_view(self, retained_item):
+        """Draw the panes. Returns whether the reader shows, and posts to prefetch for."""
         # Resolve only this bounded metadata window under the matched read.
         # Terminal output can block; no lazy queue access may follow its flush.
-        prefetch_items=tuple(items[item_selected:item_selected+MAX_IMAGES_PREFETCHED]) if author_panel is None and not metadata_loading else ()
+        prefetch_items=tuple(self.items[self.item_selected:self.item_selected+MAX_IMAGES_PREFETCHED]) if self.author_panel is None and not self.metadata_loading else ()
         clear_before_flush=False
-        reader_shown = stdscr.getmaxyx()[1] >= WIDE_COLUMNS or focus == 'preview'
+        reader_shown = self.stdscr.getmaxyx()[1] >= WIDE_COLUMNS or self.focus == 'preview'
         if not reader_shown:
-            if writes:clear_before_flush=True
-            else:inline_image.clear()
-        post_id = item.get("_reddit_id", "")
+            if self.writes:clear_before_flush=True
+            else:self.inline_image.clear()
+        self.post_id = self.item.get("_reddit_id", "")
         content_key = (
-            source["id"],
-            item.get("_item_id", ""),
-            item.get("title", ""),
-            item_body_key(item),
-            preview_mode,
+            self.source["id"],
+            self.item.get("_item_id", ""),
+            self.item.get("title", ""),
+            item_body_key(self.item),
+            self.preview_mode,
         )
-        if content_key != last_content_key:
-            if writes:clear_before_flush=True
-            else:inline_image.clear()
-            stdscr.clearok(True)
-            last_content_key = content_key
-            media_expanded = False
+        if content_key != self.last_content_key:
+            if self.writes:clear_before_flush=True
+            else:self.inline_image.clear()
+            self.stdscr.clearok(True)
+            self.last_content_key = content_key
+            self.media_expanded = False
             if not reader_shown:
-                reader_layout.clear()
-        if reader_shown and preview_mode == "comments" and post_id and post_id not in comments_cache:
-            if writes:clear_before_flush=True
-            else:inline_image.clear()
-            if post_id in comment_errors:
-                comment_errors.move_to_end(post_id)
-                status = f"Comments unavailable: {comment_errors[post_id]}"
-            elif comment_worker.submit(("comments", post_id), load_comments, post_id, replace_queued=True):
-                status = "Loading Reddit comments in the background…"
-        comments = comments_cache.get(post_id)
-        if post_id in comments_cache:
-            comments_cache.move_to_end(post_id)
-        search_status = status
-        if retained_item is not None:
-            search_status = metadata_error or 'Loading the visible list…'
-        if search_results.pending:
-            processed, total = search_results.progress
-            search_status = f"Searching complete content: {processed}/{total} · / changes or clears · q Quit"
-        elif search_results.error:
-            search_status = search_results.error
-        elif search_query and search_results.unavailable:
-            search_status = f"Search partial · {search_results.unavailable} cached bod{'y' if search_results.unavailable == 1 else 'ies'} unavailable · r Reload"
-        search_error = search_results.error or (
-            "Some cached article bodies could not be searched. Press r to reload this source, or change / Search."
-            if search_query and search_results.unavailable else ""
-        )
-        if author_panel is not None and reader_layout.pending:
-            reader_layout.clear()
-        max_scroll = draw(
-            stdscr,
-            sources,
-            source_selected,
-            [] if metadata_loading else items,
-            item_selected,
-            preview_scroll,
+                self.reader_layout.clear()
+        if reader_shown and self.preview_mode == "comments" and self.post_id and self.post_id not in self.comments_cache:
+            if self.writes:clear_before_flush=True
+            else:self.inline_image.clear()
+            if self.post_id in self.comment_errors:
+                self.comment_errors.move_to_end(self.post_id)
+                self.status = f"Comments unavailable: {self.comment_errors[self.post_id]}"
+            elif self.comment_worker.submit(("comments", self.post_id), load_comments, self.post_id, replace_queued=True):
+                self.status = "Loading Reddit comments in the background…"
+        comments = self.comments_cache.get(self.post_id)
+        if self.post_id in self.comments_cache:
+            self.comments_cache.move_to_end(self.post_id)
+        search_status, search_error = self.search_message(retained_item)
+        if self.author_panel is not None and self.reader_layout.pending:
+            self.reader_layout.clear()
+        self.max_scroll = draw(
+            self.stdscr,
+            self.sources,
+            self.source_selected,
+            [] if self.metadata_loading else self.items,
+            self.item_selected,
+            self.preview_scroll,
             search_status,
-            focus,
-            preview_mode,
+            self.focus,
+            self.preview_mode,
             comments,
-            reader_action,
-            search_query,
-            include_filtered,
-            reader_layout,
-            search_results.pending,
+            self.reader_action,
+            self.search_query,
+            self.include_filtered,
+            self.reader_layout,
+            self.search_results.pending,
             search_error,
-            sidebar,
-            author_panel,
-            preview_error=preview_failure_hint(item) if current_media_url(item) in image_errors else "",
-            undo_available=hide_undo.flag if hide_undo.targets else False,
-            question=read_all is not None and status == read_all[2],
-            restart_notice=restart_notice.message if restart_notice is not None else "",
-            flush=not bool(writes),
-            metadata_pending=metadata_loading,
-            metadata_error=metadata_error,
-            metadata_count=len(items) if metadata_loading else None,
-            media_expanded=media_expanded,
-            sources_top=sources_top,
-            items_top=items_top,
+            self.sidebar,
+            self.author_panel,
+            preview_error=preview_failure_hint(self.item) if current_media_url(self.item) in self.image_errors else "",
+            undo_available=self.hide_undo.flag if self.hide_undo.targets else False,
+            question=self.read_all is not None and self.status == self.read_all[2],
+            restart_notice=self.restart_notice.message if self.restart_notice is not None else "",
+            flush=not bool(self.writes),
+            metadata_pending=self.metadata_loading,
+            metadata_error=self.metadata_error,
+            metadata_count=len(self.items) if self.metadata_loading else None,
+            media_expanded=self.media_expanded,
+            sources_top=self.sources_top,
+            items_top=self.items_top,
             retained_item=retained_item,
         )
-        rendered_source_id = source["id"]
-        rendered_item=item
-        if not metadata_loading:
-            metadata_origin=source['id'],item_selected,item,reader_layout.readable
-        if writes:rendered_view=input_view()
-        frame_stack.close()  # Release SQLite before curses/graphics can block on terminal output.
-        if clear_before_flush:inline_image.clear()
-        image_processes.keep(image_prefetch_urls(prefetch_items,0,set(),MAX_IMAGES_PREFETCHED))
-        if writes:stdscr.refresh()
-        height, width = stdscr.getmaxyx()
+        self.rendered_source_id = self.source["id"]
+        self.rendered_item=self.item
+        if not self.metadata_loading:
+            self.metadata_origin=self.source['id'],self.item_selected,self.item,self.reader_layout.readable
+        if self.writes:self.rendered_view=self.input_view()
+        self.frame_stack.close()  # Release SQLite before curses/graphics can block on terminal output.
+        if clear_before_flush:self.inline_image.clear()
+        self.image_processes.keep(image_prefetch_urls(prefetch_items,0,set(),MAX_IMAGES_PREFETCHED))
+        if self.writes:self.stdscr.refresh()
+        return reader_shown, prefetch_items
+
+    def search_message(self, retained_item):
+        search_status = self.status
+        if retained_item is not None:
+            search_status = self.metadata_error or 'Loading the visible list…'
+        if self.search_results.pending:
+            processed, total = self.search_results.progress
+            search_status = f"Searching complete content: {processed}/{total} · / changes or clears · q Quit"
+        elif self.search_results.error:
+            search_status = self.search_results.error
+        elif self.search_query and self.search_results.unavailable:
+            search_status = f"Search partial · {self.search_results.unavailable} cached bod{'y' if self.search_results.unavailable == 1 else 'ies'} unavailable · r Reload"
+        search_error = self.search_results.error or (
+            "Some cached article bodies could not be searched. Press r to reload this source, or change / Search."
+            if self.search_query and self.search_results.unavailable else ""
+        )
+        return search_status, search_error
+
+    def show_preview(self, reader_shown) -> bool:
+        """Show the post's image. True means it failed and the screen needs redrawing."""
+        height, width = self.stdscr.getmaxyx()
         _, items_end = pane_layout(width)
         pixel_width, pixel_height = terminal_pixel_size(sys.stdout.fileno(), width, height)
         preview_failed_now = False
-        if reader_shown and author_panel is None and preview_mode == "post" and current_media_url(item):
+        if reader_shown and self.author_panel is None and self.preview_mode == "post" and current_media_url(self.item):
             pane = inline_image_pane(
-                item,
+                self.item,
                 width - items_end - 4,
-                preview_scroll,
-                height - (6 if item.get("url") else 4),
+                self.preview_scroll,
+                height - (6 if self.item.get("url") else 4),
                 width,
                 height,
                 pixel_width,
                 pixel_height,
                 items_end + 3,
-                expanded=media_expanded,
+                expanded=self.media_expanded,
             )
             if pane:
-                image_url = current_media_url(item)
-                if image_url in image_errors:
-                    image_errors.move_to_end(image_url)
-                    inline_image.clear()
-                    status = f"Image unavailable: {image_errors[image_url]}"
-                elif local_image := image_cache.get(image_url):
-                    if not inline_image.show(local_image, pane):
-                        remember_error(image_errors, image_url, "terminal graphics failed")
-                        status = "Image unavailable: terminal graphics failed."
+                image_url = current_media_url(self.item)
+                if image_url in self.image_errors:
+                    self.image_errors.move_to_end(image_url)
+                    self.inline_image.clear()
+                    self.status = f"Image unavailable: {self.image_errors[image_url]}"
+                elif local_image := self.image_cache.get(image_url):
+                    if not self.inline_image.show(local_image, pane):
+                        remember_error(self.image_errors, image_url, "terminal graphics failed")
+                        self.status = "Image unavailable: terminal graphics failed."
                         preview_failed_now = True
                 else:
-                    inline_image.clear()
-                    if image_worker.submit(
-                        ("image", image_url), image_processes.prepare, image_url, materialize_image,
-                        image_url, Path(image_temp.name), replace_queued=True
+                    self.inline_image.clear()
+                    if self.image_worker.submit(
+                        ("image", image_url), self.image_processes.prepare, image_url, materialize_image,
+                        image_url, Path(self.image_temp.name), replace_queued=True
                     ):
-                        status = "Loading image in the background…"
+                        self.status = "Loading image in the background…"
             else:
-                inline_image.clear()
+                self.inline_image.clear()
         else:
-            inline_image.clear()
-        pending_images = {identity for kind, identity in image_worker.pending if kind == "image"}
+            self.inline_image.clear()
+        return preview_failed_now
+
+    def prefetch_images(self, prefetch_items):
+        pending_images = {identity for kind, identity in self.image_worker.pending if kind == "image"}
         available = MAX_IMAGES_PREFETCHED - len(pending_images)
-        if available > 0 and author_panel is None:
-            excluded = set(image_cache) | set(image_errors) | pending_images
+        if available > 0 and self.author_panel is None:
+            excluded = set(self.image_cache) | set(self.image_errors) | pending_images
             for image_url in image_prefetch_urls(prefetch_items, 0, excluded, available):
-                image_worker.submit(("image", image_url), image_processes.prepare, image_url,
-                                    materialize_image, image_url, Path(image_temp.name))
-        if preview_failed_now:
-            # Show failure/context immediately, even with no key or worker
-            # event pending. The error ledger prevents a repeated render loop.
-            continue
-        frame_stack.close()  # No pinned read may survive an input/prompt/media wait.
-        if writes and writes.deferred and pending_key is not None:
-            writes.wait(.001)
-            continue  # Keep the lookahead packet intact until the frozen action is admitted.
+                self.image_worker.submit(("image", image_url), self.image_processes.prepare, image_url,
+                                    materialize_image, image_url, Path(self.image_temp.name))
+
+    # --- Keys
+
+    def idle_timeout(self) -> int:
+        if (self.metadata_loading and not self.metadata_error or self.search_results.pending
+                or self.reader_layout.preparing or self.writes and self.writes.pending):
+            return 10
+        if (self.worker.pending or self.comment_worker.pending or self.image_worker.pending
+                or self.checkpoints and self.checkpoints.pending):
+            return 100
+        return self.refresh.wait_ms()
+
+    def wait_for_key(self):
+        """Returns (key, the view it was typed in), or key -1 when there is news to draw."""
         clock_update = time.monotonic() + 60
         while True:
-            idle_timeout = 10 if metadata_loading and not metadata_error or search_results.pending or reader_layout.preparing or writes and writes.pending else 100 if worker.pending or comment_worker.pending or image_worker.pending or checkpoints and checkpoints.pending else refresh.wait_ms()
-            stdscr.timeout(idle_timeout)
-            if pending_key is not None:
-                key, pending_key = pending_key, None
-                click_view,pending_click_view=pending_click_view,None
+            idle_timeout = self.idle_timeout()
+            self.stdscr.timeout(idle_timeout)
+            if self.pending_key is not None:
+                key, self.pending_key = self.pending_key, None
+                click_view,self.pending_click_view=self.pending_click_view,None
             else:
-                key = input_reader.read(idle_timeout)
-                click_view=rendered_view
+                key = self.input_reader.read(idle_timeout)
+                click_view=self.rendered_view
             if key != -1:
                 break
-            if writes and writes.writer.received.is_set():break
-            if metadata_loading and not metadata_error:break
-            source_results=worker.poll(limit=MAX_SOURCE_PENDING if writes else MAX_SOURCE_RESULTS_PER_TURN)
-            if writes:
+            if self.writes and self.writes.writer.received.is_set():break
+            if self.metadata_loading and not self.metadata_error:break
+            source_results=self.worker.poll(limit=MAX_SOURCE_PENDING if self.writes else MAX_SOURCE_RESULTS_PER_TURN)
+            if self.writes:
                 # Refresh completions are background bookkeeping, not render
                 # events. Only the final committed batch wakes the UI. Other
                 # input, reader, image and user-write events still render.
-                for result in source_results:collect_refresh_result(result)
+                for result in source_results:self.collect_refresh_result(result)
                 source_results.clear()
                 result=None  # Do not retain the last complete source body while idle.
-                submit_refresh_batch()
-                if not quitting:refresh.submit_due(worker)
-            else:ready_results.extend(source_results)
-            ready_results.extend(comment_worker.poll())
-            ready_image_results.extend(image_worker.poll())
-            if ready_results or ready_image_results or reader_layout.poll():
+                self.submit_refresh_batch()
+                if not self.quitting:self.refresh.submit_due(self.worker)
+            else:self.ready_results.extend(source_results)
+            self.ready_results.extend(self.comment_worker.poll())
+            self.ready_image_results.extend(self.image_worker.poll())
+            if self.ready_results or self.ready_image_results or self.reader_layout.poll():
                 break
-            if search_results.pending:
+            if self.search_results.pending:
                 break  # Feed/poll bounded search work without blocking input.
-            if checkpoints and checkpoints.needs_poll():
+            if self.checkpoints and self.checkpoints.needs_poll():
                 break  # Service commits/results/retries even without another key or source refresh.
-            if restart_notice is not None and restart_notice.poll():
+            if self.restart_notice is not None and self.restart_notice.poll():
                 break  # A passive notice must appear even while the reader is idle.
-            if not writes and not quitting and refresh.submit_due(worker):
-                view_revision = -1
-                status = "Refreshing sources in the background; cached content stays available."
+            if not self.writes and not self.quitting and self.refresh.submit_due(self.worker):
+                self.view_revision = -1
+                self.status = "Refreshing sources in the background; cached content stays available."
                 break
             if time.monotonic() >= clock_update:
                 break
-        if key == -1:
-            continue
-        if writes:
-            if key==ord('q') or key==27 and author_panel is None:
-                if metadata_action is not None and not metadata_quit:
-                    metadata_quit=True
-                    status='Waiting for the item action before exit… q again cancels the waiting action.'
-                    continue
-                metadata_action=None
-                flush_metadata_read()
-                if not writes.pending:return
-                quitting=True
-                status='Finishing saved changes before exit…'
-                continue
-            if quitting:continue
-            if writes.deferred:
-                pending_key=key
-                pending_target,pending_location=capture_input_target()
-                pending_click_view=click_view
-                continue
-            key_frame=frame_stack.enter_context(writes.frame())
-            if not key_frame.ready:
-                frame_stack.close()
-                pending_key=key
-                pending_target,pending_location=capture_input_target()
-                pending_click_view=click_view
-                continue
-            if pending_location is not None:
-                location,pending_location=pending_location,None
-                if location!=(metadata_pages.row_epoch(writes.state.queue.mark),source['id'],metadata_requested_index,
-                              include_filtered,search_query) and key in (
-                        ord('m'),ord('s'),ord('x'),ord('a'),ord('o'),ord('y'),ord('v'),ord('V'),ord('e'),ord('['),ord(']'),10,13,curses.KEY_ENTER):
-                    status='Item changed. Review it and retry the action.'
-                    continue
-            if metadata_loading and author_panel is None and (
-                    key in (ord('m'),ord('s'),ord('x'),ord('a'),ord('o'),ord('y'),ord('v'),ord('V'),ord('e'),ord('['),ord(']'),ord('f')) or
-                    key in (10,13,curses.KEY_ENTER) and focus!='sources'):
-                if metadata_error:
-                    status='Cached items unavailable. Action not applied. r Reload; q Quit.'
-                elif (key in (ord('m'),ord('s'),ord('x')) and metadata_action is None and metadata_anchor is not None
-                        and metadata_anchor[2]==0 and isinstance(metadata_anchor[1].get('_body_ref'),BodyReference)
-                        and all(field in metadata_anchor[1] for field in ('_read','_saved','_hidden'))):
-                    # A refreshed/reordered view still has an exact seen item.
-                    # Freeze that item now; an ordinal-only loading action must
-                    # wait, but a known Save must survive later navigation.
-                    previous=metadata_anchor[1]
-                    flag={ord('m'):'read',ord('s'):'saved',ord('x'):'hidden'}[key]
-                    expected=input_target(source['id'],previous)
-                    if pending_target is None or pending_target[:3]+pending_target[4:]==expected[:3]+expected[4:]:
-                        pending_action(flag_writes.freeze(source['id'],previous,flag,
-                            flag=='hidden' or previous.get('_'+flag)!='1',item_id))
-                    else:status='Item changed. Review it and retry the action.'
-                elif metadata_action is None:
-                    metadata_action=(key,(prepared.key,source['id'],item_selected,focus,preview_mode,reader_action),pending_target)
-                    status='Waiting for the selected item before applying the action…'
-                else:status='An item action is already waiting. Navigation cancels it; q waits to finish.'
-                pending_target=None
-                continue
-            if (isinstance(key,MouseEvent) and key.left_click and not key.shift and
-                    pane_for_x(key.x,stdscr.getmaxyx()[1],focus)!='sources' and click_view!=input_view()):
-                status='View changed. Review it and click again.'
-                pending_target=None
-                continue
-            if pending_target is not None:
-                changed=pending_target!=input_target(source['id'],item)
-                pending_target=None
-                if changed and key in (ord('m'),ord('s'),ord('x'),ord('a'),ord('o'),ord('y'),ord('v'),ord('V'),ord('e'),ord('['),ord(']'),10,13,curses.KEY_ENTER):
-                    status='Item changed. Review it and retry the action.'
-                    continue
-        if key in (ord('g'),ord('G'),ord('/')):metadata_anchor=None
-        if read_all is not None and key != ord('M'):
-            read_all, status = None, 'Nothing marked read.'
-        if key == ord('a') and author_panel is None:
-            owner = author_mutes.owner(source, item, sources)
-            if owner is None:
-                status = 'Author controls require a Reddit post or Reddit source.'
-            else:
-                frame_stack.close()
-                inline_image.clear()
-                author_panel = AuthorPanel(owner, author_mutes.current_author(item, owner),
-                                           (focus, preview_mode, preview_scroll, reader_action), item)
-                focus, preview_mode, preview_scroll, reader_action = 'preview', 'post', 0, -1
-                status = 'Choose an author action. Enter applies it; Esc returns without a change.'
-            continue
-        if author_panel is not None:
-            if key in (27, ord('a')):
-                focus, preview_mode, preview_scroll, reader_action = author_panel.bookmark
-                author_panel = None
-                status = 'Returned from author filters.'
-                continue
-            if isinstance(key, MouseEvent) and pane_for_x(key.x, stdscr.getmaxyx()[1], focus) == 'preview':
-                if key.wheel:
-                    wheel, pending_key = coalesce_sgr_wheel(input_reader, key, stdscr.getmaxyx()[1])
-                    pending_click_view=rendered_view
-                    author_panel.scroll(wheel)
-                elif key.left_click and not key.shift:
-                    author_panel.click(key.y)
-                continue
-            if key in (curses.KEY_DOWN, ord('j'), curses.KEY_UP, ord('k')):
-                author_panel.move(1 if key in (curses.KEY_DOWN, ord('j')) else -1)
-                continue
-            if key in (10, 13, curses.KEY_ENTER):
-                if not author_panel.choices:
-                    status = 'No author selected. Esc returns to the feed.'
-                    continue
-                choice = author_panel.choices[author_panel.selected]
-                if choice.action == 'configured':
-                    status = 'This author rule is configured in TOML; edit that rule to remove it.'
-                    continue
-                if writes:
-                    pending_action(cache_jobs.Author(author_panel.source_id,choice.author,choice.action=='mute'))
-                    continue
-                author_counts = None
-                if queues:
-                    try:
-                        author_counts = queues.author_snapshot(author_panel.source_id, choice.author)
-                    except sqlite3.Error:
-                        pass  # A badge-cache miss must not prevent a valid preference write.
-                try:
-                    owner = sources_by_id[author_panel.source_id]
-                    author_mutes.set_muted(connection, owner, choice.author, choice.action == 'mute')
-                except (sqlite3.Error, OSError, ValueError) as error:
-                    author_counts = None
-                    status = 'Author filter not saved. ' + cache_error_message(error, retry='Retry Enter after fixing the cache.')
-                    continue
-                if queues:
-                    try:
-                        queues.authors_changed(author_counts, queue_store.policies(sources, filter_values))
-                    except sqlite3.Error:
-                        pass  # Preference committed; the helper dropped stale badges for a normal recount.
-                author_counts = None
-                search_results.clear()
-                selection_to_restore, view_revision = author_panel.original_item, -1
-                status = ('Muted' if choice.action == 'mute' else 'Unmuted') + f' u/{choice.author} in {owner["title"]}. Saved posts stay visible.'
-                continue
-            if key == ord('q'):
-                pass
-            elif isinstance(key, MouseEvent) or key in (9, getattr(curses,'KEY_BTAB',-1), curses.KEY_LEFT, ord('h'), ord('f'), ord('?')):
-                old_focus, preview_mode, preview_scroll, reader_action = author_panel.bookmark
-                if key in (ord('f'), ord('?')):
-                    focus = old_focus
-                author_panel = None
-            else:
-                status = '↑/↓ selects; Enter changes the author rule; Esc returns; q quits.'
-                continue
-        if key in (ord("q"), 27):
+        return key, click_view
+
+    def hold_key(self, key, click_view):
+        self.pending_key=key
+        self.pending_target,self.pending_location=self.capture_input_target()
+        self.pending_click_view=click_view
+
+    def quit_after_writes(self):
+        if self.metadata_action is not None and not self.metadata_quit:
+            self.metadata_quit=True
+            self.status='Waiting for the item action before exit… q again cancels the waiting action.'
             return
+        self.metadata_action=None
+        self.flush_metadata_read()
+        if not self.writes.pending:return self.quit()
+        self.quitting=True
+        self.status='Finishing saved changes before exit…'
+
+    def admit_key(self, key, click_view) -> bool:
+        """Check a key against the saved state. False means it was held, refused or used."""
+        if key == ord('q') or key == 27 and self.author_panel is None:
+            return self.quit_after_writes()
+        if self.quitting:return False
+        if self.writes.deferred:
+            self.hold_key(key, click_view)
+            return False
+        key_frame=self.frame_stack.enter_context(self.writes.frame())
+        if not key_frame.ready:
+            self.frame_stack.close()
+            self.hold_key(key, click_view)
+            return False
+        if self.pending_location is not None:
+            location,self.pending_location=self.pending_location,None
+            if location!=(metadata_pages.row_epoch(self.writes.state.queue.mark),self.source['id'],self.metadata_requested_index,
+                          self.include_filtered,self.search_query) and key in ITEM_KEYS + ENTER_KEYS:
+                self.status='Item changed. Review it and retry the action.'
+                return False
+        if self.metadata_loading and self.author_panel is None and (
+                key in ITEM_KEYS or key==ord('f') or key in ENTER_KEYS and self.focus!='sources'):
+            self.wait_for_item(key)
+            self.pending_target = None
+            return False
+        if (isinstance(key,MouseEvent) and key.left_click and not key.shift and
+                pane_for_x(key.x,self.stdscr.getmaxyx()[1],self.focus)!='sources' and click_view!=self.input_view()):
+            self.status='View changed. Review it and click again.'
+            self.pending_target=None
+            return False
+        if self.pending_target is not None:
+            changed=self.pending_target!=self.input_target(self.source['id'],self.item)
+            self.pending_target=None
+            if changed and key in ITEM_KEYS + ENTER_KEYS:
+                self.status='Item changed. Review it and retry the action.'
+                return False
+        return True
+
+    def wait_for_item(self, key):
+        """Hold an item action until the selected post has loaded."""
+        if self.metadata_error:
+            self.status='Cached items unavailable. Action not applied. r Reload; q Quit.'
+        elif (key in (ord('m'),ord('s'),ord('x')) and self.metadata_action is None and self.metadata_anchor is not None
+                and self.metadata_anchor[2]==0 and isinstance(self.metadata_anchor[1].get('_body_ref'),BodyReference)
+                and all(field in self.metadata_anchor[1] for field in ('_read','_saved','_hidden'))):
+            # A refreshed/reordered view still has an exact seen item.
+            # Freeze that item now; an ordinal-only loading action must
+            # wait, but a known Save must survive later navigation.
+            previous=self.metadata_anchor[1]
+            flag={ord('m'):'read',ord('s'):'saved',ord('x'):'hidden'}[key]
+            expected=self.input_target(self.source['id'],previous)
+            if self.pending_target is None or self.pending_target[:3]+self.pending_target[4:]==expected[:3]+expected[4:]:
+                self.pending_action(flag_writes.freeze(self.source['id'],previous,flag,
+                    flag=='hidden' or previous.get('_'+flag)!='1',item_id))
+            else:self.status='Item changed. Review it and retry the action.'
+        elif self.metadata_action is None:
+            self.metadata_action=(key,(self.prepared.key,self.source['id'],self.item_selected,self.focus,self.preview_mode,self.reader_action),self.pending_target)
+            self.status='Waiting for the selected item before applying the action…'
+        else:self.status='An item action is already waiting. Navigation cancels it; q waits to finish.'
+
+    def handle_key(self, key, click_view) -> None:
+        if self.writes and not self.admit_key(key, click_view):
+            return
+        if key in (ord('g'),ord('G'),ord('/')):self.metadata_anchor=None
+        if self.read_all is not None and key != ord('M'):
+            self.read_all, self.status = None, 'Nothing marked read.'
+        if key == ord('a') and self.author_panel is None:
+            return self.open_author_panel()
+        if self.author_panel is not None and not self.author_panel_key(key):
+            return
+        if key in (ord('q'), 27):
+            return self.quit()
         if isinstance(key, MouseEvent):
-            mouse_x, mouse_y = key.x, key.y
-            mouse_focus = pane_for_x(mouse_x, stdscr.getmaxyx()[1], focus)
+            return self.handle_mouse(key, click_view)
+        if key == ord(' ') and self.focus == 'sources' and self.sidebar and self.source_selected in self.sidebar.children:
+            return self.toggle_group()
+        if key in (ord('m'), ord('s'), ord('x')) and self.item.get('_kind') == 'health':
+            self.status = "Source diagnostics are read-only. r retries this source; i returns."
+            return
+        action = self.KEYS.get(key)
+        if action:
+            action(self, key)
+
+    def open_author_panel(self):
+        owner = author_mutes.owner(self.source, self.item, self.sources)
+        if owner is None:
+            self.status = 'Author controls require a Reddit post or Reddit source.'
+        else:
+            self.frame_stack.close()
+            self.inline_image.clear()
+            self.author_panel = AuthorPanel(owner, author_mutes.current_author(self.item, owner),
+                                            (self.focus, self.preview_mode, self.preview_scroll, self.reader_action), self.item)
+            self.focus, self.preview_mode, self.preview_scroll, self.reader_action = 'preview', 'post', 0, -1
+            self.status = 'Choose an author action. Enter applies it; Esc returns without a change.'
+
+    def author_panel_key(self, key) -> bool:
+        """Handle a key in the author panel. True means the key also acts on the feed."""
+        if key in (27, ord('a')):
+            self.focus, self.preview_mode, self.preview_scroll, self.reader_action = self.author_panel.bookmark
+            self.author_panel = None
+            self.status = 'Returned from author filters.'
+            return False
+        if isinstance(key, MouseEvent) and pane_for_x(key.x, self.stdscr.getmaxyx()[1], self.focus) == 'preview':
             if key.wheel:
-                wheel, pending_key = coalesce_sgr_wheel(input_reader, key, stdscr.getmaxyx()[1])
-                pending_click_view=rendered_view
-                visible = max(1, stdscr.getmaxyx()[0] - 4)
-                if mouse_focus == 'sources':
-                    if sidebar:
-                        rows, start = sidebar.viewport(source_selected, visible, sources_top)
-                        count = len(rows)
-                    else:
-                        count = len(sources)
-                        start = source_groups.viewport_start(source_selected, count, visible, sources_top)
-                    near = source_groups.viewport_start(source_selected, count, visible, start + wheel)
-                    if near != start:
-                        sources_top = near
-                elif mouse_focus == 'items':
-                    start = source_groups.viewport_start(item_selected, len(items), visible, items_top)
-                    near = source_groups.viewport_start(item_selected, len(items), visible, start + wheel)
-                    if near != start:
-                        items_top = near
-                else:
-                    preview_scroll = max(0, min(max_scroll, preview_scroll + wheel))
-                continue
-            if not key.left_click or key.shift:
-                continue
-            clicked_at = time.monotonic()
-            double_clicked = last_click_position == (mouse_x, mouse_y) and clicked_at - last_click_at <= 0.35
-            last_click_at, last_click_position = clicked_at, (mouse_x, mouse_y)
-            focus = mouse_focus
-            if focus != "preview":
-                reader_action = -1
-            height, width = stdscr.getmaxyx()
-            sources_end, items_end = pane_layout(width)
-            visible = height - 4
-            if mouse_y == 0 and focus == "preview" and post_id:
-                comments_left = items_end + 11
-                preview_mode = "comments" if comments_left <= mouse_x < comments_left + 8 else "post"
-                preview_scroll = 0
-                reader_action = -1
-            elif 2 <= mouse_y < height - 2 and focus == "sources":
-                if sidebar:
-                    rows = sidebar.window(source_selected, visible, sources_top)
-                    entry = rows[mouse_y - 2] if mouse_y - 2 < len(rows) else None
-                    if entry is None or entry.index is None:
-                        continue
-                    if entry.index in sidebar.children and mouse_x in (2, 3):
-                        selected = sidebar.toggle(entry.index, source_selected)
-                        if selected != source_selected:
-                            source_selected, item_selected, preview_scroll, preview_mode = selected, 0, 0, 'post'
-                        continue
-                    selected = entry.index
-                else:
-                    source_start = source_groups.viewport_start(source_selected, len(sources), visible, sources_top)
-                    selected = source_start + mouse_y - 2
-                if selected < len(sources) and selected != source_selected:
-                    source_selected, item_selected, preview_scroll, preview_mode = selected, 0, 0, 'post'
-            elif 2 <= mouse_y < height - 2 and focus == "items":
-                item_start = source_groups.viewport_start(item_selected, len(items), visible, items_top)
-                selected = item_start + mouse_y - 2
-                if selected < len(items):
-                    item_selected = leave_item(item_selected, selected)
-                    preview_scroll, preview_mode = 0, "post"
-            elif focus == "preview" and mouse_y == height - 3 and item.get("url"):
-                reader_action = reader_action_at(mouse_x, items_end + 2)
-                if reader_action >= 0:
-                    frame_stack.close()
-                    status = activate_reader_action(item, reader_action)
-            elif 2 <= mouse_y < height - 3 and focus == "preview":
-                reader_action = -1
-                preview_width = width - items_end - 4
-                toolbar_row = preview_image_row(item, preview_width) - preview_scroll
-                if preview_mode == 'post' and mouse_y == toolbar_row:
-                    visible_rows = height - (6 if item.get('url') else 4)
-                    for left, control in media_control_spans(item, preview_width, expanded=media_expanded,
-                                                           can_expand=media_expanded or current_media_url(item) not in image_errors and can_expand_image(item, preview_width, visible_rows)):
-                        if control.key is not None and control.enabled and items_end + 2 + left <= mouse_x < items_end + 2 + left + len(control.label):
-                            # Reuse the keyboard path, including frozen-target
-                            # checks, rather than a separate mouse media player.
-                            pending_key, pending_click_view = control.key, click_view
-                            pending_target = input_target(source['id'], item) if writes else None
-                            break
-            if double_clicked:
-                if focus == "sources":
-                    focus, status = "items", "Items focused."
-                elif focus == "items" and items:
-                    if metadata is not None and metadata.supported(items):
-                        selected_item=items.cached_item(item_selected)
-                        if selected_item is None:
-                            focus,preview_mode,preview_scroll='preview','post',0
-                            continue
-                        item=selected_item
-                    else:item = items[item_selected]
-                    if item.get("video"):
-                        frame_stack.close()
-                        inline_image.clear()
-                        status = play_video(stdscr, item["video"], renderer)
-                    else:
-                        focus, preview_mode, preview_scroll = "preview", "post", 0
-            continue
-        if key in (ord("h"), curses.KEY_LEFT, ord("l"), curses.KEY_RIGHT):
-            delta = -1 if key in (ord("h"), curses.KEY_LEFT) else 1
-            focus, reader_action = horizontal_target(focus, reader_action, delta, bool(item.get("url")))
-            status = (
-                f"{READER_ACTIONS[reader_action][1].strip('[] ')} selected. Enter activates."
-                if reader_action >= 0
-                else f"{focus.title()} focused."
-            )
-        elif key == ord('e'):
-            if focus != 'preview' or preview_mode != 'post' or not current_media_url(item):
-                continue
-            if not media_expanded and current_media_url(item) in image_errors:
-                status = preview_failure_hint(item)
-                continue
-            height, width = stdscr.getmaxyx()
-            _, items_end = pane_layout(width)
-            if not media_expanded and not can_expand_image(item, width - items_end - 4, height - (6 if item.get('url') else 4)):
-                status = 'Preview already uses the available space. Enlarge the terminal to expand it.'
-                continue
-            media_expanded = not media_expanded
-            reader_action, preview_scroll = -1, 0
-            status = ('Expanded image in the reader. e fits it back.' + (' [] changes gallery images.' if len(item_images(item)) > 1 else '')
-                      if media_expanded else 'Image fitted to the compact reader preview.')
-        elif key in (ord("["), ord("]")):
-            images = item_images(item)
-            if focus != "preview" or preview_mode != "post" or len(images) < 2:
-                continue
-            index = media_index(item)
-            next_index = max(0, min(len(images) - 1, index + (1 if key == ord("]") else -1)))
-            if next_index != index:
-                item["_media_index"] = str(next_index)
-                if queues:
-                    queues.remember_media(item)
-            reader_action, preview_scroll = -1, 0
-            status = media_label(item)
-        elif key in (ord("j"), curses.KEY_DOWN):
-            if focus == "preview" and reader_action >= 0:
-                continue
-            previous_source, previous_item = source_selected, item_selected
-            source_selected, item_selected, preview_scroll = navigate(1)
-            if focus == "items":
-                item_selected = leave_item(previous_item, item_selected)
-            if source_selected != previous_source or item_selected != previous_item:
-                preview_mode = "post"
-                reader_action = -1
-        elif key in (ord("k"), curses.KEY_UP):
-            if focus == "preview" and reader_action >= 0:
-                reader_action = -1
-                status = "Post content focused."
-                continue
-            previous_source, previous_item = source_selected, item_selected
-            source_selected, item_selected, preview_scroll = navigate(-1)
-            if focus == "items":
-                item_selected = leave_item(previous_item, item_selected)
-            if source_selected != previous_source or item_selected != previous_item:
-                preview_mode = "post"
-                reader_action = -1
-        elif key == ord(' ') and focus == 'sources' and sidebar and source_selected in sidebar.children:
-            sidebar.toggle(source_selected, source_selected)
-            status = 'Individual sources expanded.' if source_selected in sidebar.expanded else 'Individual sources collapsed. Enter reads the combined feed.'
-        elif key in (ord("d"), ord(" ")):
-            reader_action = -1
-            preview_scroll = min(max_scroll, preview_scroll + max(1, stdscr.getmaxyx()[0] - 6))
-        elif key in (ord("u"), ord("b")):
-            reader_action = -1
-            preview_scroll = max(0, preview_scroll - max(1, stdscr.getmaxyx()[0] - 6))
-        elif key == ord("g"):
-            if focus == "sources":
-                sources_top = None
-                source_selected = sidebar.edge() if sidebar else 0
-                item_selected, preview_scroll = 0, 0
-            elif focus == "items":
-                items_top = None
-                item_selected = leave_item(item_selected, 0)
-            else:
-                preview_scroll = 0
-            preview_mode = "post"
-            reader_action = -1
-        elif key == ord("G"):
-            if focus == "sources":
-                sources_top = None
-                source_selected = sidebar.edge(last=True) if sidebar else len(sources) - 1
-                item_selected = 0
-            elif focus == "items":
-                items_top = None
-                item_selected = leave_item(item_selected, max(0, len(items) - 1))
-            else:
-                preview_scroll = max_scroll
-            preview_mode = "post"
-            reader_action = -1
-        elif key in (ord("\t"), getattr(curses, "KEY_BTAB", -1)):
-            backward = key == getattr(curses, "KEY_BTAB", -1)
-            focus, preview_mode = tab_target(focus, preview_mode, backward, bool(post_id))
-            preview_scroll = 0
-            reader_action = -1
-        elif key in (10, 13, curses.KEY_ENTER):
-            if focus == "preview" and reader_action >= 0:
-                frame_stack.close()
-                status = activate_reader_action(item, reader_action)
-                continue
-            if focus == "sources":
-                focus, status = "items", "Items focused. ↑/↓ selects an item."
-                continue
-            if not items:
-                status = "No items. Press r to refresh this source."
-                continue
-            video = item.get("video")
-            if video:
-                frame_stack.close()
-                inline_image.clear()
-                status = play_video(stdscr, video, renderer)
-            else:
-                focus, preview_mode, preview_scroll = "preview", "post", 0
-                status = "Reading source diagnostics. r retries this source; i returns." if item.get("_kind") == "health" else "Reading in the reader pane. Tab opens comments when available."
-        elif key in (ord("m"), ord("s"), ord("x")) and item.get("_kind") == "health":
-            status = "Source diagnostics are read-only. r retries this source; i returns."
-        elif key == ord("m") and items:
-            mark_read = item.get("_read") != "1"
-            if change_flag('read', mark_read):
-                status = "Marked read." if mark_read else "Marked unread."
-        elif key == ord('M'):
-            # Two presses: the first freezes and counts the rows now listed,
-            # so posts that arrive before the second are never marked unseen.
-            scope = source['id'], search_query, include_filtered
-            if not writes or not hasattr(items, 'unread_targets'):
-                status = 'Mark all read works in feed lists. Open a feed, topic or Unread first.'
-            elif read_all is not None and (read_all[0], read_all[2]) == (scope, status):
-                pending_action(cache_jobs.ReadAll(read_all[1]))
-                read_all = None
-            elif targets := items.unread_targets():
-                stories = len({(target[2] or target[:2]) for target in targets})
-                where = source['title'] + (f' matching /{search_query}' if search_query else '')
-                status = (f"M again marks {stories:,} post{'s' if stories != 1 else ''} read in {where}. Any other key cancels."
-                          if stdscr.getmaxyx()[1] >= WIDE_COLUMNS else f"M again marks {stories:,} read; other keys cancel.")
-                # A later status message replaces the question, so M must ask again.
-                read_all = scope, targets, status
-            else:
-                status = 'Nothing unread here.'
-        elif key == ord("s") and items:
-            saved = item.get("_saved") != "1"
-            if change_flag('saved', saved):
-                status = "Saved." if saved else "Removed from saved."
-        elif key == ord("x") and items:
-            if change_flag('hidden', True):
-                if not queues:
-                    for candidate in sources:
-                        candidate["_items"] = [visible for visible in candidate.get("_items", []) if visible is not item]
-                status = "Hidden · z Undo hide"
-        elif key == ord('z'):
-            if writes:
-                if writes.hide_pending:status='Wait for the hide to finish, then z to undo.'
-                elif hide_undo.targets:pending_action(cache_jobs.Undo(hide_undo.targets,hide_undo.flag))
-                else:status='Nothing to undo. z restores the last hide or mark-all-read in this session.'
-                continue
-            if not hide_undo.targets:
-                status = "Nothing to undo. z restores the last hide in this session."
-                continue
+                wheel, self.pending_key = coalesce_sgr_wheel(self.input_reader, key, self.stdscr.getmaxyx()[1])
+                self.pending_click_view=self.rendered_view
+                self.author_panel.scroll(wheel)
+            elif key.left_click and not key.shift:
+                self.author_panel.click(key.y)
+            return False
+        if key in (curses.KEY_DOWN, ord('j'), curses.KEY_UP, ord('k')):
+            self.author_panel.move(1 if key in (curses.KEY_DOWN, ord('j')) else -1)
+            return False
+        if key in ENTER_KEYS:
+            self.apply_author_choice()
+            return False
+        if key == ord('q'):
+            pass
+        elif isinstance(key, MouseEvent) or key in (9, getattr(curses,'KEY_BTAB',-1), curses.KEY_LEFT, ord('h'), ord('f'), ord('?')):
+            old_focus, self.preview_mode, self.preview_scroll, self.reader_action = self.author_panel.bookmark
+            if key in (ord('f'), ord('?')):
+                self.focus = old_focus
+            self.author_panel = None
+        else:
+            self.status = '↑/↓ selects; Enter changes the author rule; Esc returns; q quits.'
+            return False
+        return True
+
+    def apply_author_choice(self):
+        if not self.author_panel.choices:
+            self.status = 'No author selected. Esc returns to the feed.'
+            return
+        choice = self.author_panel.choices[self.author_panel.selected]
+        if choice.action == 'configured':
+            self.status = 'This author rule is configured in TOML; edit that rule to remove it.'
+            return
+        if self.writes:
+            self.pending_action(cache_jobs.Author(self.author_panel.source_id,choice.author,choice.action=='mute'))
+            return
+        author_counts = None
+        if self.queues:
             try:
-                restored = hide_undo.restore(connection)
-            except (sqlite3.Error, OSError) as error:
-                flag_failure(error)
-                continue
-            if queues:
-                queues.invalidate(content=False)
+                author_counts = self.queues.author_snapshot(self.author_panel.source_id, choice.author)
+            except sqlite3.Error:
+                pass  # A badge-cache miss must not prevent a valid preference write.
+        try:
+            owner = self.sources_by_id[self.author_panel.source_id]
+            author_mutes.set_muted(self.connection, owner, choice.author, choice.action == 'mute')
+        except (sqlite3.Error, OSError, ValueError) as error:
+            self.status = 'Author filter not saved. ' + cache_error_message(error, retry='Retry Enter after fixing the cache.')
+            return
+        if self.queues:
+            try:
+                self.queues.authors_changed(author_counts, queue_store.policies(self.sources, filter_values))
+            except sqlite3.Error:
+                pass  # Preference committed; the helper dropped stale badges for a normal recount.
+        self.search_results.clear()
+        self.selection_to_restore, self.view_revision = self.author_panel.original_item, -1
+        self.status = ('Muted' if choice.action == 'mute' else 'Unmuted') + f' u/{choice.author} in {owner["title"]}. Saved posts stay visible.'
+
+    # --- Mouse
+
+    def handle_mouse(self, key, click_view):
+        mouse_x, mouse_y = key.x, key.y
+        mouse_focus = pane_for_x(mouse_x, self.stdscr.getmaxyx()[1], self.focus)
+        if key.wheel:
+            return self.scroll_pane(key, mouse_focus)
+        if not key.left_click or key.shift:
+            return
+        clicked_at = time.monotonic()
+        double_clicked = self.last_click_position == (mouse_x, mouse_y) and clicked_at - self.last_click_at <= 0.35
+        self.last_click_at, self.last_click_position = clicked_at, (mouse_x, mouse_y)
+        self.focus = mouse_focus
+        if self.focus != "preview":
+            self.reader_action = -1
+        height, width = self.stdscr.getmaxyx()
+        _, items_end = pane_layout(width)
+        visible = height - 4
+        if mouse_y == 0 and self.focus == "preview" and self.post_id:
+            comments_left = items_end + 11
+            self.preview_mode = "comments" if comments_left <= mouse_x < comments_left + 8 else "post"
+            self.preview_scroll = 0
+            self.reader_action = -1
+        elif 2 <= mouse_y < height - 2 and self.focus == "sources":
+            if not self.click_source(mouse_x, mouse_y, visible):
+                return
+        elif 2 <= mouse_y < height - 2 and self.focus == "items":
+            item_start = source_groups.viewport_start(self.item_selected, len(self.items), visible, self.items_top)
+            selected = item_start + mouse_y - 2
+            if selected < len(self.items):
+                self.item_selected = self.leave_item(self.item_selected, selected)
+                self.preview_scroll, self.preview_mode = 0, "post"
+        elif self.focus == "preview" and mouse_y == height - 3 and self.item.get("url"):
+            self.reader_action = reader_action_at(mouse_x, items_end + 2)
+            if self.reader_action >= 0:
+                self.activate(self.reader_action)
+        elif 2 <= mouse_y < height - 3 and self.focus == "preview":
+            self.reader_action = -1
+            self.click_media_controls(mouse_x, mouse_y, width, height, click_view)
+        if double_clicked:
+            self.open_clicked()
+
+    def scroll_pane(self, key, mouse_focus):
+        wheel, self.pending_key = coalesce_sgr_wheel(self.input_reader, key, self.stdscr.getmaxyx()[1])
+        self.pending_click_view=self.rendered_view
+        visible = max(1, self.stdscr.getmaxyx()[0] - 4)
+        if mouse_focus == 'sources':
+            if self.sidebar:
+                rows, start = self.sidebar.viewport(self.source_selected, visible, self.sources_top)
+                count = len(rows)
             else:
-                for candidate in sources:
-                    if candidate.get('type') != 'combined' and candidate['id'] in restored.sources:
-                        candidate['_items'] = cached_items(connection, candidate['id'], body_store=body_store)
-            search_results.clear()  # Undo can reintroduce a formerly removed match.
-            selection_to_restore, view_revision = restored.bookmark, -1
-            preview_mode, preview_scroll, reader_action = 'post', 0, -1
-            status = 'Hide undone. Existing filters still apply.' if restored.count else 'Nothing left to restore from that hide.'
-        elif key == ord("o"):
-            frame_stack.close()
-            status = activate_reader_action(item, 0)
-        elif key == ord("y"):
-            frame_stack.close()
-            status = activate_reader_action(item, 1)
-        elif key in (ord("v"), ord("V")):
-            video = item.get("video")
-            if video:
-                frame_stack.close()
-                inline_image.clear()
-                status = play_video(stdscr, video, "native" if key == ord("V") else renderer)
+                count = len(self.sources)
+                start = source_groups.viewport_start(self.source_selected, count, visible, self.sources_top)
+            near = source_groups.viewport_start(self.source_selected, count, visible, start + wheel)
+            if near != start:
+                self.sources_top = near
+        elif mouse_focus == 'items':
+            start = source_groups.viewport_start(self.item_selected, len(self.items), visible, self.items_top)
+            near = source_groups.viewport_start(self.item_selected, len(self.items), visible, start + wheel)
+            if near != start:
+                self.items_top = near
+        else:
+            self.preview_scroll = max(0, min(self.max_scroll, self.preview_scroll + wheel))
+
+    def click_source(self, mouse_x, mouse_y, visible) -> bool:
+        """Select a clicked source. False means the click has no source to open."""
+        if self.sidebar:
+            rows = self.sidebar.window(self.source_selected, visible, self.sources_top)
+            entry = rows[mouse_y - 2] if mouse_y - 2 < len(rows) else None
+            if entry is None or entry.index is None:
+                return False
+            if entry.index in self.sidebar.children and mouse_x in (2, 3):
+                selected = self.sidebar.toggle(entry.index, self.source_selected)
+                if selected != self.source_selected:
+                    self.source_selected, self.item_selected, self.preview_scroll, self.preview_mode = selected, 0, 0, 'post'
+                return False
+            selected = entry.index
+        else:
+            source_start = source_groups.viewport_start(self.source_selected, len(self.sources), visible, self.sources_top)
+            selected = source_start + mouse_y - 2
+        if selected < len(self.sources) and selected != self.source_selected:
+            self.source_selected, self.item_selected, self.preview_scroll, self.preview_mode = selected, 0, 0, 'post'
+        return True
+
+    def click_media_controls(self, mouse_x, mouse_y, width, height, click_view):
+        _, items_end = pane_layout(width)
+        preview_width = width - items_end - 4
+        toolbar_row = preview_image_row(self.item, preview_width) - self.preview_scroll
+        if self.preview_mode == 'post' and mouse_y == toolbar_row:
+            visible_rows = height - (6 if self.item.get('url') else 4)
+            for left, control in media_control_spans(self.item, preview_width, expanded=self.media_expanded,
+                                                   can_expand=self.media_expanded or current_media_url(self.item) not in self.image_errors and can_expand_image(self.item, preview_width, visible_rows)):
+                if control.key is not None and control.enabled and items_end + 2 + left <= mouse_x < items_end + 2 + left + len(control.label):
+                    # Reuse the keyboard path, including frozen-target
+                    # checks, rather than a separate mouse media player.
+                    self.pending_key, self.pending_click_view = control.key, click_view
+                    self.pending_target = self.input_target(self.source['id'], self.item) if self.writes else None
+                    break
+
+    def open_clicked(self):
+        if self.focus == "sources":
+            self.focus, self.status = "items", "Items focused."
+        elif self.focus == "items" and self.items:
+            if self.metadata is not None and self.metadata.supported(self.items):
+                selected_item=self.items.cached_item(self.item_selected)
+                if selected_item is None:
+                    self.focus,self.preview_mode,self.preview_scroll='preview','post',0
+                    return
+                self.item=selected_item
+            else:self.item = self.items[self.item_selected]
+            if self.item.get("video"):
+                self.play(self.item["video"], self.renderer)
             else:
-                status = "This item has no video."
-        elif key == ord("t"):
-            renderers = ("kitty", "tct", "native")
-            renderer = renderers[(renderers.index(renderer) + 1) % len(renderers)]
-            status = ("GPU window selected. Enter or v plays; q closes video and returns."
-                      if renderer == "native" else f"{renderer.upper()} video rendering selected.")
-        elif key == ord("1"):
-            renderer, status = "kitty", "Kitty raster rendering selected."
-        elif key == ord("2"):
-            renderer, status = "tct", "TCT half-block character rendering selected."
-        elif key == ord("3"):
-            renderer, status = "native", "GPU window selected. Enter or v plays; q closes video and returns."
-        elif key == ord("/"):
-            frame_stack.close()
-            inline_image.clear()
-            query = prompt_search(stdscr)
-            if query is None:
-                continue
-            search_query = query
-            items_top = None
-            selection_to_restore = None
-            item_selected, preview_scroll, reader_action = 0, 0, -1
-            status = f"Filtered by /{search_query}." if search_query else "Search cleared."
-        elif key == ord("f"):
-            selection_to_restore = item
-            include_filtered = not include_filtered
-            if writes:
-                writes.want(include_filtered,time.time()-86400)
-            elif queues:
-                queues.set_include_filtered(include_filtered)
-            view_revision = -1
-            status = "All posts shown. f restores noise filters; no read/save/hide flags changed." if include_filtered else "Balanced noise filters active. Unknown posts stay visible; f shows matches."
-        elif key == ord("i"):
-            if source.get("view") == "health":
-                if health_bookmark:
-                    identity, selection_to_restore, preview_scroll, focus, preview_mode, reader_action, search_query = health_bookmark
-                    source_selected = next((index for index, candidate in enumerate(sources) if candidate['id'] == identity), 0)
-                    search_source_id = sources[source_selected]['id']
-                    health_bookmark = None
-                else:
-                    source_selected, item_selected, preview_scroll, focus, preview_mode, reader_action = 0, 0, 0, "sources", "post", -1
-                status = "Returned from source health."
+                self.focus, self.preview_mode, self.preview_scroll = "preview", "post", 0
+
+    # --- Item actions
+
+    def flag_failure(self, error):
+        self.status = "Item state not saved. " + cache_error_message(
+            error, retry="Retry the item action after fixing the cache.")
+
+    def rejected_flag(self):
+        if self.queues:
+            self.queues.invalidate()
+        else:
+            grouped = self.item.get('_group_items')
+            members = grouped if isinstance(grouped, list) else [self.item]
+            identities = {member.get('_source_id', self.source['id']) for member in members}
+            for candidate in self.sources:
+                if candidate.get('type') != 'combined' and candidate['id'] in identities:
+                    candidate['_items'] = cached_items(self.connection, candidate['id'], body_store=self.body_store)
+        self.search_results.clear()
+        self.reader_layout.clear()
+        self.view_revision = -1
+        self.status = "Item changed or disappeared. Reselect it and retry."
+
+    def leave_item(self, previous_index: int, next_index: int) -> int:
+        if self.metadata is not None and self.metadata_loading and previous_index!=next_index:
+            if self.metadata_anchor is not None:
+                self.metadata_anchor=self.metadata_anchor[0],self.metadata_anchor[1],self.metadata_anchor[2]+next_index-previous_index
+            if self.metadata_origin is not None and self.metadata_origin[:2]==(self.source['id'],previous_index):
+                origin,readable=self.metadata_origin[2:]
+                if readable and origin.get('_read')!='1' and self.metadata_read is None:
+                    self.metadata_read=self.source['id'],flag_writes.freeze(self.source['id'],origin,'read',True,item_id)
+            self.metadata_origin=None
+            return next_index
+        if not self.reader_layout.readable:
+            return next_index  # A loading/error placeholder is not a read receipt.
+        read_requested = bool(self.item and self.item.get('_read') != '1' and self.item.get('_kind') != 'health'
+                              and previous_index != next_index)
+        if self.writes:
+            if not read_requested:return next_index
+            destination=(self.items.cached_item(next_index) if self.metadata is not None and self.metadata.supported(self.items)
+                         else self.items[next_index] if 0<=next_index<len(self.items) else None)
+            command=flag_writes.freeze(self.source['id'],self.item,'read',True,item_id)
+            if self.metadata is not None and destination is None and 0<=next_index<len(self.items):
+                self.metadata_read=self.source['id'],command
+                self.metadata_origin=None
+                return next_index
+            if self.writes.automatic_read(command) and destination is not None:
+                self.pending_read_selection=self.source['id'],next_index,destination
+                if self.pending_key is not None:self.pending_target=self.input_target(self.source['id'],destination)
+            return next_index
+        snapshot = self.queues.flag_snapshot(self.item) if self.queues and read_requested else None
+        destination = self.items.cached_item(next_index) if snapshot is not None and isinstance(self.items, queue_store.QueueRows) else None
+        try:
+            next_index = mark_item_read_on_leave(self.connection, self.source, self.item, previous_index, next_index)
+            if read_requested and self.item.get('_read') != '1':
+                self.rejected_flag()
+                if destination is not None:
+                    self.selection_to_restore = destination
+                return next_index
+        except (sqlite3.Error, OSError) as error:
+            self.flag_failure(error)
+            return next_index
+        # SQLite counts rolled-back updates too. Only the post-commit UI flag
+        # published by set_item_flag is a successful read receipt.
+        if read_requested and self.item.get('_read') == '1':
+            self.read_revision = self.connection.total_changes
+            if self.queues:
+                self.queues.flags_changed(snapshot, flag='read')
+                self.search_results.flags_changed(self.item, 'read', True)
+            if destination is not None:
+                # Auto-read can invalidate Unread before a ready refresh is
+                # consumed. Keep only the already-cached requested destination;
+                # never load another page just to create this one-turn bookmark.
+                self.pending_read_selection = self.source['id'], next_index, destination
+        return next_index
+
+    def change_flag(self, flag, value):
+        if self.writes:
+            self.pending_action(flag_writes.freeze(self.source['id'],self.item,flag,value,item_id))
+            return False  # The confirmed receipt, not admission, publishes success.
+        snapshot = self.queues.flag_snapshot(self.item) if self.queues else None
+        try:
+            hidden_targets = self.hide_undo.capture(self.connection, self.source['id'], self.item, item_id) if flag == 'hidden' and value else ()
+            if set_item_flag(self.connection, self.source['id'], self.item, flag, value) is False:
+                self.rejected_flag()
+                return False
+        except (sqlite3.Error, OSError) as error:
+            self.flag_failure(error)
+            return False
+        self.hide_undo.remember(hidden_targets)
+        if self.queues:
+            self.queues.flags_changed(snapshot, flag=flag)
+            self.search_results.flags_changed(self.item, flag, value)
+        return True
+
+    def navigate(self, delta):
+        if self.focus == 'sources':
+            self.sources_top = None
+        elif self.focus == 'items':
+            self.items_top = None
+        if self.focus == 'sources' and self.sidebar:
+            selected = self.sidebar.move(self.source_selected, delta)
+            return (selected, 0, 0) if selected != self.source_selected else (self.source_selected, self.item_selected, self.preview_scroll)
+        return move_vertical(self.focus, self.source_selected, self.item_selected, self.preview_scroll,
+                             delta, len(self.sources), len(self.items), self.max_scroll)
+
+    def activate(self, index):
+        self.frame_stack.close()
+        self.status = activate_reader_action(self.item, index)
+
+    def play(self, video, renderer):
+        self.frame_stack.close()
+        self.inline_image.clear()
+        self.status = play_video(self.stdscr, video, renderer)
+
+    # --- One method per key; KEYS below names them
+
+    def move_sideways(self, key):
+        delta = -1 if key in (ord("h"), curses.KEY_LEFT) else 1
+        self.focus, self.reader_action = horizontal_target(self.focus, self.reader_action, delta, bool(self.item.get("url")))
+        self.status = (
+            f"{READER_ACTIONS[self.reader_action][1].strip('[] ')} selected. Enter activates."
+            if self.reader_action >= 0
+            else f"{self.focus.title()} focused."
+        )
+
+    def toggle_media_size(self, key):
+        if self.focus != 'preview' or self.preview_mode != 'post' or not current_media_url(self.item):
+            return
+        if not self.media_expanded and current_media_url(self.item) in self.image_errors:
+            self.status = preview_failure_hint(self.item)
+            return
+        height, width = self.stdscr.getmaxyx()
+        _, items_end = pane_layout(width)
+        if not self.media_expanded and not can_expand_image(self.item, width - items_end - 4, height - (6 if self.item.get('url') else 4)):
+            self.status = 'Preview already uses the available space. Enlarge the terminal to expand it.'
+            return
+        self.media_expanded = not self.media_expanded
+        self.reader_action, self.preview_scroll = -1, 0
+        self.status = ('Expanded image in the reader. e fits it back.' + (' [] changes gallery images.' if len(item_images(self.item)) > 1 else '')
+                  if self.media_expanded else 'Image fitted to the compact reader preview.')
+
+    def change_image(self, key):
+        images = item_images(self.item)
+        if self.focus != "preview" or self.preview_mode != "post" or len(images) < 2:
+            return
+        index = media_index(self.item)
+        next_index = max(0, min(len(images) - 1, index + (1 if key == ord("]") else -1)))
+        if next_index != index:
+            self.item["_media_index"] = str(next_index)
+            if self.queues:
+                self.queues.remember_media(self.item)
+        self.reader_action, self.preview_scroll = -1, 0
+        self.status = media_label(self.item)
+
+    def move_vertically(self, key):
+        delta = 1 if key in (ord("j"), curses.KEY_DOWN) else -1
+        if self.focus == "preview" and self.reader_action >= 0:
+            if delta < 0:
+                self.reader_action = -1
+                self.status = "Post content focused."
+            return
+        previous_source, previous_item = self.source_selected, self.item_selected
+        self.source_selected, self.item_selected, self.preview_scroll = self.navigate(delta)
+        if self.focus == "items":
+            self.item_selected = self.leave_item(previous_item, self.item_selected)
+        if self.source_selected != previous_source or self.item_selected != previous_item:
+            self.preview_mode = "post"
+            self.reader_action = -1
+
+    def toggle_group(self):
+        self.sidebar.toggle(self.source_selected, self.source_selected)
+        self.status = 'Individual sources expanded.' if self.source_selected in self.sidebar.expanded else 'Individual sources collapsed. Enter reads the combined feed.'
+
+    def page_down(self, key):
+        self.reader_action = -1
+        self.preview_scroll = min(self.max_scroll, self.preview_scroll + max(1, self.stdscr.getmaxyx()[0] - 6))
+
+    def page_up(self, key):
+        self.reader_action = -1
+        self.preview_scroll = max(0, self.preview_scroll - max(1, self.stdscr.getmaxyx()[0] - 6))
+
+    def go_first(self, key):
+        if self.focus == "sources":
+            self.sources_top = None
+            self.source_selected = self.sidebar.edge() if self.sidebar else 0
+            self.item_selected, self.preview_scroll = 0, 0
+        elif self.focus == "items":
+            self.items_top = None
+            self.item_selected = self.leave_item(self.item_selected, 0)
+        else:
+            self.preview_scroll = 0
+        self.preview_mode = "post"
+        self.reader_action = -1
+
+    def go_last(self, key):
+        if self.focus == "sources":
+            self.sources_top = None
+            self.source_selected = self.sidebar.edge(last=True) if self.sidebar else len(self.sources) - 1
+            self.item_selected = 0
+        elif self.focus == "items":
+            self.items_top = None
+            self.item_selected = self.leave_item(self.item_selected, max(0, len(self.items) - 1))
+        else:
+            self.preview_scroll = self.max_scroll
+        self.preview_mode = "post"
+        self.reader_action = -1
+
+    def next_pane(self, key):
+        backward = key == getattr(curses, "KEY_BTAB", -1)
+        self.focus, self.preview_mode = tab_target(self.focus, self.preview_mode, backward, bool(self.post_id))
+        self.preview_scroll = 0
+        self.reader_action = -1
+
+    def enter(self, key):
+        if self.focus == "preview" and self.reader_action >= 0:
+            return self.activate(self.reader_action)
+        if self.focus == "sources":
+            self.focus, self.status = "items", "Items focused. ↑/↓ selects an item."
+            return
+        if not self.items:
+            self.status = "No items. Press r to refresh this source."
+            return
+        video = self.item.get("video")
+        if video:
+            self.play(video, self.renderer)
+        else:
+            self.focus, self.preview_mode, self.preview_scroll = "preview", "post", 0
+            self.status = "Reading source diagnostics. r retries this source; i returns." if self.item.get("_kind") == "health" else "Reading in the reader pane. Tab opens comments when available."
+
+    def toggle_read(self, key):
+        if not self.items:
+            return
+        mark_read = self.item.get("_read") != "1"
+        if self.change_flag('read', mark_read):
+            self.status = "Marked read." if mark_read else "Marked unread."
+
+    def mark_all_read(self, key):
+        # Two presses: the first freezes and counts the rows now listed,
+        # so posts that arrive before the second are never marked unseen.
+        scope = self.source['id'], self.search_query, self.include_filtered
+        if not self.writes or not hasattr(self.items, 'unread_targets'):
+            self.status = 'Mark all read works in feed lists. Open a feed, topic or Unread first.'
+        elif self.read_all is not None and (self.read_all[0], self.read_all[2]) == (scope, self.status):
+            self.pending_action(cache_jobs.ReadAll(self.read_all[1]))
+            self.read_all = None
+        elif targets := self.items.unread_targets():
+            stories = len({(target[2] or target[:2]) for target in targets})
+            where = self.source['title'] + (f' matching /{self.search_query}' if self.search_query else '')
+            self.status = (f"M again marks {stories:,} post{'s' if stories != 1 else ''} read in {where}. Any other key cancels."
+                      if self.stdscr.getmaxyx()[1] >= WIDE_COLUMNS else f"M again marks {stories:,} read; other keys cancel.")
+            # A later status message replaces the question, so M must ask again.
+            self.read_all = scope, targets, self.status
+        else:
+            self.status = 'Nothing unread here.'
+
+    def toggle_saved(self, key):
+        if not self.items:
+            return
+        saved = self.item.get("_saved") != "1"
+        if self.change_flag('saved', saved):
+            self.status = "Saved." if saved else "Removed from saved."
+
+    def hide(self, key):
+        if not self.items:
+            return
+        if self.change_flag('hidden', True):
+            if not self.queues:
+                for candidate in self.sources:
+                    candidate["_items"] = [visible for visible in candidate.get("_items", []) if visible is not self.item]
+            self.status = "Hidden · z Undo hide"
+
+    def undo(self, key):
+        if self.writes:
+            if self.writes.hide_pending:self.status='Wait for the hide to finish, then z to undo.'
+            elif self.hide_undo.targets:self.pending_action(cache_jobs.Undo(self.hide_undo.targets,self.hide_undo.flag))
+            else:self.status='Nothing to undo. z restores the last hide or mark-all-read in this session.'
+            return
+        if not self.hide_undo.targets:
+            self.status = "Nothing to undo. z restores the last hide in this session."
+            return
+        try:
+            restored = self.hide_undo.restore(self.connection)
+        except (sqlite3.Error, OSError) as error:
+            self.flag_failure(error)
+            return
+        if self.queues:
+            self.queues.invalidate(content=False)
+        else:
+            for candidate in self.sources:
+                if candidate.get('type') != 'combined' and candidate['id'] in restored.sources:
+                    candidate['_items'] = cached_items(self.connection, candidate['id'], body_store=self.body_store)
+        self.search_results.clear()  # Undo can reintroduce a formerly removed match.
+        self.selection_to_restore, self.view_revision = restored.bookmark, -1
+        self.preview_mode, self.preview_scroll, self.reader_action = 'post', 0, -1
+        self.status = 'Hide undone. Existing filters still apply.' if restored.count else 'Nothing left to restore from that hide.'
+
+    def open_original(self, key):
+        self.activate(0)
+
+    def copy_link(self, key):
+        self.activate(1)
+
+    def play_item(self, key):
+        video = self.item.get("video")
+        if video:
+            self.play(video, "native" if key == ord("V") else self.renderer)
+        else:
+            self.status = "This item has no video."
+
+    def next_renderer(self, key):
+        renderers = ("kitty", "tct", "native")
+        self.renderer = renderers[(renderers.index(self.renderer) + 1) % len(renderers)]
+        self.status = ("GPU window selected. Enter or v plays; q closes video and returns."
+                  if self.renderer == "native" else f"{self.renderer.upper()} video rendering selected.")
+
+    def pick_renderer(self, key):
+        self.renderer, self.status = {
+            ord("1"): ("kitty", "Kitty raster rendering selected."),
+            ord("2"): ("tct", "TCT half-block character rendering selected."),
+            ord("3"): ("native", "GPU window selected. Enter or v plays; q closes video and returns."),
+        }[key]
+
+    def search(self, key):
+        self.frame_stack.close()
+        self.inline_image.clear()
+        query = prompt_search(self.stdscr)
+        if query is None:
+            return
+        self.search_query = query
+        self.items_top = None
+        self.selection_to_restore = None
+        self.item_selected, self.preview_scroll, self.reader_action = 0, 0, -1
+        self.status = f"Filtered by /{self.search_query}." if self.search_query else "Search cleared."
+
+    def toggle_filters(self, key):
+        self.selection_to_restore = self.item
+        self.include_filtered = not self.include_filtered
+        if self.writes:
+            self.writes.want(self.include_filtered,time.time()-86400)
+        elif self.queues:
+            self.queues.set_include_filtered(self.include_filtered)
+        self.view_revision = -1
+        self.status = "All posts shown. f restores noise filters; no read/save/hide flags changed." if self.include_filtered else "Balanced noise filters active. Unknown posts stay visible; f shows matches."
+
+    def toggle_health(self, key):
+        if self.source.get("view") == "health":
+            if self.health_bookmark:
+                identity, self.selection_to_restore, self.preview_scroll, self.focus, self.preview_mode, self.reader_action, self.search_query = self.health_bookmark
+                self.source_selected = next((index for index, candidate in enumerate(self.sources) if candidate['id'] == identity), 0)
+                self.search_source_id = self.sources[self.source_selected]['id']
+                self.health_bookmark = None
             else:
-                health_bookmark = (source['id'], item, preview_scroll, focus, preview_mode, reader_action, search_query)
-                origin = item.get('_source_id', '') if source.get('type') == 'combined' else source['id']
-                source_selected = next(index for index, candidate in enumerate(sources) if candidate.get('view') == 'health')
-                item_selected = next((index for index, row in enumerate(sources[source_selected].get('_items', [])) if row.get('_health_source_id') == origin), 0)
-                preview_scroll, focus, preview_mode, reader_action = 0, "items", "post", -1
-                search_query, search_source_id = "", sources[source_selected]['id']
-                status = "Source health. ↑/↓ selects a source; r retries it; i returns."
-        elif key == ord("?"):
-            frame_stack.close()
-            inline_image.clear()
-            show_help(stdscr, renderer, input_reader=input_reader)
-        elif key == ord("r"):
-            if metadata is not None and metadata_error:metadata.cancel()
-            if not reader_layout.readable and not reader_layout.pending:
-                reader_layout.clear()  # Retry failed preparation even after an unchanged source response.
-            frame_stack.close()
-            if not writes:inline_image.clear()
-            comment_errors.pop(post_id, None)
-            image_errors.pop(current_media_url(item), None)
-            targets = [sources_by_id[item['_health_source_id']]] if item.get('_health_source_id') else source_groups.refresh_members(source, sources)
-            submitted = sum(refresh.request(worker, target["id"], force=True) for target in targets)
-            queued = sum(bool(target.get('_refresh_queued')) for target in targets)
-            if submitted or queued:
-                if not writes:view_revision = -1
-                status = ((f"Refreshing {len(refresh_batch.members)} sources; results appear together. Cached posts stay readable."
-                           if submitted else f"Queued {queued} source{'s' if queued != 1 else ''} for full refresh; results appear together.")
-                          if writes else f"Refreshing {submitted} source{'s' if submitted != 1 else ''}; {queued} queued for full refresh."
-                          if submitted else f"Queued {queued} source{'s' if queued != 1 else ''} for full refresh; cached posts stay readable.")
-            else:
-                status = ("Source paused: cached posts only. Set paused = false in config and restart to resume."
-                          if targets and all(source_groups.paused(target) for target in targets)
-                          else f"{source['title']} is already refreshing.")
+                self.source_selected, self.item_selected, self.preview_scroll, self.focus, self.preview_mode, self.reader_action = 0, 0, 0, "sources", "post", -1
+            self.status = "Returned from source health."
+        else:
+            self.health_bookmark = (self.source['id'], self.item, self.preview_scroll, self.focus, self.preview_mode, self.reader_action, self.search_query)
+            origin = self.item.get('_source_id', '') if self.source.get('type') == 'combined' else self.source['id']
+            self.source_selected = next(index for index, candidate in enumerate(self.sources) if candidate.get('view') == 'health')
+            self.item_selected = next((index for index, row in enumerate(self.sources[self.source_selected].get('_items', [])) if row.get('_health_source_id') == origin), 0)
+            self.preview_scroll, self.focus, self.preview_mode, self.reader_action = 0, "items", "post", -1
+            self.search_query, self.search_source_id = "", self.sources[self.source_selected]['id']
+            self.status = "Source health. ↑/↓ selects a source; r retries it; i returns."
+
+    def help(self, key):
+        self.frame_stack.close()
+        self.inline_image.clear()
+        show_help(self.stdscr, self.renderer, input_reader=self.input_reader)
+
+    def reload(self, key):
+        if self.metadata is not None and self.metadata_error:self.metadata.cancel()
+        if not self.reader_layout.readable and not self.reader_layout.pending:
+            self.reader_layout.clear()  # Retry failed preparation even after an unchanged source response.
+        self.frame_stack.close()
+        if not self.writes:self.inline_image.clear()
+        self.comment_errors.pop(self.post_id, None)
+        self.image_errors.pop(current_media_url(self.item), None)
+        targets = [self.sources_by_id[self.item['_health_source_id']]] if self.item.get('_health_source_id') else source_groups.refresh_members(self.source, self.sources)
+        submitted = sum(self.refresh.request(self.worker, target["id"], force=True) for target in targets)
+        queued = sum(bool(target.get('_refresh_queued')) for target in targets)
+        if submitted or queued:
+            if not self.writes:self.view_revision = -1
+            self.status = ((f"Refreshing {len(self.refresh_batch.members)} sources; results appear together. Cached posts stay readable."
+                       if submitted else f"Queued {queued} source{'s' if queued != 1 else ''} for full refresh; results appear together.")
+                      if self.writes else f"Refreshing {submitted} source{'s' if submitted != 1 else ''}; {queued} queued for full refresh."
+                      if submitted else f"Queued {queued} source{'s' if queued != 1 else ''} for full refresh; cached posts stay readable.")
+        else:
+            self.status = ("Source paused: cached posts only. Set paused = false in config and restart to resume."
+                      if targets and all(source_groups.paused(target) for target in targets)
+                      else f"{self.source['title']} is already refreshing.")
+
+    KEYS = {
+        ord("h"): move_sideways, curses.KEY_LEFT: move_sideways, ord("l"): move_sideways, curses.KEY_RIGHT: move_sideways,
+        ord("j"): move_vertically, curses.KEY_DOWN: move_vertically, ord("k"): move_vertically, curses.KEY_UP: move_vertically,
+        ord("d"): page_down, ord(" "): page_down, ord("u"): page_up, ord("b"): page_up,
+        ord("g"): go_first, ord("G"): go_last,
+        ord("\t"): next_pane, getattr(curses, "KEY_BTAB", -1): next_pane,
+        10: enter, 13: enter, curses.KEY_ENTER: enter,
+        ord("m"): toggle_read, ord("M"): mark_all_read, ord("s"): toggle_saved, ord("x"): hide, ord("z"): undo,
+        ord("o"): open_original, ord("y"): copy_link,
+        ord("e"): toggle_media_size, ord("["): change_image, ord("]"): change_image,
+        ord("v"): play_item, ord("V"): play_item, ord("t"): next_renderer,
+        ord("1"): pick_renderer, ord("2"): pick_renderer, ord("3"): pick_renderer,
+        ord("/"): search, ord("f"): toggle_filters, ord("i"): toggle_health, ord("?"): help, ord("r"): reload,
+    }
 
 
 def self_test() -> None:

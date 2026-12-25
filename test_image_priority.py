@@ -52,7 +52,7 @@ def priority_probe(*, navigation='arrows', return_to_first=False):
             '    if args[0][0]=="image":\n        stats["pending"]=max(stats["pending"],len(self.pending))\n'
             '    return admitted\n'
             'def draw(*args,**kwargs):\n'
-            '    frame=sys._getframe(1).f_locals\n'
+            '    frame=vars(sys._getframe(1).f_locals["self"])\n'
             '    stats["jobs"]=max(stats["jobs"],len(frame["image_processes"]._jobs))\n'
             '    stats["image_errors"]=max(stats["image_errors"],len(frame["image_errors"]))\n'
             '    return original_draw(*args,**kwargs)\n'

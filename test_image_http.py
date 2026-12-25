@@ -422,7 +422,7 @@ def http_ui_probe(*, navigation='arrows', quit_during_read=False, blocking_basel
             'original_init,original_draw,original_show=dashboard.BackgroundWorker.__init__,dashboard.draw,dashboard.InlineImage.show\n'
             'def init(self,*args,**kwargs):\n    original_init(self,*args,**kwargs); workers.append(self)\n'
             'def draw(*args,**kwargs):\n'
-            '    state=sys._getframe(1).f_locals\n'
+            '    state=vars(sys._getframe(1).f_locals["self"])\n'
             '    stats["image_errors"]=max(stats["image_errors"],len(state["image_errors"]))\n'
             '    stats["pending"]=max(stats["pending"],len(state["image_worker"].pending))\n'
             '    stats["active"]=max(stats["active"],len(state["image_processes"]._active))\n'

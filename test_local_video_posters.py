@@ -345,7 +345,7 @@ def show(self,path,pane):
     prepared.append((path,dashboard.png_dimensions(path)))
     return native_show(self,path,pane)
 def draw(*args,**kwargs):
-    state=sys._getframe(1).f_locals
+    state=vars(sys._getframe(1).f_locals['self'])
     stats['errors']=max(stats['errors'],len(state['image_errors']))
     stats['scroll']=max(stats['scroll'],state['preview_scroll'])
     if state['focus']=='preview' and state['preview_scroll']>0:
