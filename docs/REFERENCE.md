@@ -2534,9 +2534,14 @@ The remaining coverage and verification gaps are tracked in
 ### Feed history
 
 Collected unread stories remain available in their source view and, unless the
-source is browse-only, **Unread**,
-even when too old for **Today**. No extra saving step is required. The normal
-read-on-leave behavior still applies: once reviewed, an unsaved/unhidden story
+source is browse-only, **Unread**, for 30 days after publication, even when too
+old for **Today**. After that they are marked read at the next launch or content
+refresh of their source. Undated posts age from when the feed last listed them.
+Saved and hidden posts are never changed. Set `unread_days` in a source block to
+use another limit, or `unread_days = 0` to keep its posts unread until you read
+them (an explicit `retain_unread = true` does the same).
+
+The normal read-on-leave behavior still applies: once reviewed or expired, an unsaved/unhidden story
 becomes eligible for the 30-day/500-read-row limit on a later successful content
 refresh. Saved and hidden rows stay protected regardless of read state.
 
@@ -2548,7 +2553,8 @@ retain_unread = false
 ```
 
 That source then applies the 30-day/500-row limit to all unsaved/unhidden rows,
-including unread ones. The setting must be a TOML boolean, not a quoted string.
+including recent unread ones beyond 500. Here the 30 days count from when the
+feed last listed a post, not from publication. The setting must be a TOML boolean, not a quoted string.
 It affects the next successfully committed content response; an HTTP 304 or
 failed refresh does not prune history. It does not change the request identity
 or require an extra request. Gmail and local snapshots do not support unread

@@ -1,5 +1,6 @@
-# Unread non-mail feed history is retained until reviewed by default.
-# Set retain_unread = false inside a source to prefer 30-day/500-row history.
+# Unread posts are marked read 30 days after publication. Set unread_days inside
+# a source to change that; 0 keeps its posts unread until you read them.
+# retain_unread = false also applies the 500-row history limit to unread posts.
 # Topics combine sources, not per-article classifications. An empty group is standalone.
 [[sources]]
 id = "accelerate"

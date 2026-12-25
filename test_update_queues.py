@@ -225,7 +225,7 @@ class UpdateQueueTerminalTests(unittest.TestCase):
             blocks=[]
             for identity,rows in datasets.items():
                 group={'reddit':'','ai':'AI labs & APIs','finance':'Business & finance'}[identity]
-                blocks.append(f'[[sources]]\nid={json.dumps(identity)}\ntitle={json.dumps(identity)}\ntype="rss"\n'
+                blocks.append(f'[[sources]]\nunread_days=0\nid={json.dumps(identity)}\ntitle={json.dumps(identity)}\ntype="rss"\n'
                               f'url="https://fixture.invalid/{identity}"\ngroup={json.dumps(group)}\n')
             config.write_text('\n'.join(blocks))
             with contextlib.closing(dashboard.open_cache(cache)) as connection:

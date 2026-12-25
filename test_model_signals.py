@@ -223,7 +223,7 @@ class ModelTerminalTests(unittest.TestCase):
     def test_owned_curses_saves_autoreads_and_keeps_keyboard_controls_on_cross_feed_models(self):
         with tempfile.TemporaryDirectory(prefix='signal-dash-model-hints-') as directory:
             root=Path(directory);config,cache=root/'sources.toml',root/'owned.sqlite3'
-            config.write_text('[[sources]]\nid="finance"\ntitle="Business Fixture"\ntype="rss"\n'
+            config.write_text('[[sources]]\nunread_days=0\nid="finance"\ntitle="Business Fixture"\ntype="rss"\n'
                 'group="Business & finance"\nurl="https://fixture.invalid/models"\n')
             payload=('<rss><channel><item><title>Company releases first model</title><link>https://fixture.invalid/first</link>'
                 '<pubDate>Thu, 15 Oct 2026 10:00:00 GMT</pubDate><description>OWN_FIRST_MODEL_END</description></item>'

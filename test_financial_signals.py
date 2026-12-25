@@ -327,7 +327,7 @@ class FinanceTerminalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='signal-dash-finance-') as directory:
             root = Path(directory)
             config, cache = root / 'config.toml', root / 'cache.sqlite3'
-            config.write_text('[[sources]]\nid="lab"\ntitle="AI lab"\ntype="rss"\n'
+            config.write_text('[[sources]]\nunread_days=0\nid="lab"\ntitle="AI lab"\ntype="rss"\n'
                               'url="https://fixture.invalid/lab"\ngroup="AI labs & APIs"\n')
             rows = [post('Lab raises $2 billion', identity='FIRST'),
                     post('Lab reports earnings', identity='SECOND'),

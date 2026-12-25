@@ -305,7 +305,7 @@ class ReleaseRevisionTerminalTests(unittest.TestCase):
                 root = Path(directory)
                 cache, config = root / 'cache.sqlite3', root / 'config.toml'
                 configured = sources('gemini-api')
-                config.write_text('\n'.join('[[sources]]\n' + '\n'.join(f'{key}={json.dumps(value)}' for key, value in candidate.items())
+                config.write_text('\n'.join('[[sources]]\nunread_days=0\n' + '\n'.join(f'{key}={json.dumps(value)}' for key, value in candidate.items())
                                            for candidate in configured))
                 with closing(dashboard.open_cache(cache)) as connection:
                     for candidate, rows in zip(configured, (notes('gemini-api'), notes('gemini-api', changed=True, financial=True))):

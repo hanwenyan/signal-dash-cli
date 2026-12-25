@@ -136,6 +136,7 @@ HTTP_STATE_FIELDS = ("request_key", "etag", "last_modified", "content_at", "cach
 VIRTUAL_VIEWS = (("today", "Today"), ("unread", "Unread"), ("saved", "Saved"),
                  ("media", "Media"), ("mail", "Mail"), ("health", "Source health"))
 FILTER_FIELDS = ("exclude_title_terms", "exclude_authors", "exclude_categories")
+UNREAD_DAYS = 30  # Default for unread_days: older unread posts are marked read.
 HISTORY_SOURCE_TYPES = {"rss", "index", "huggingface", "sec"}
 REMOTE_SOURCE_TYPES = HISTORY_SOURCE_TYPES | {"gmail"}
 
@@ -1195,6 +1196,14 @@ def load_sources(path: Path) -> list[dict[str, str]]:
         if retain_unread and source["type"] not in HISTORY_SOURCE_TYPES:
             raise ValueError(f"source {source['id']} retain_unread is only supported for feed history")
         source["retain_unread"] = str(retain_unread)
+        # An explicit retain_unread = true asked to keep posts until reviewed.
+        history = source["type"] in HISTORY_SOURCE_TYPES
+        unread_days = value.get("unread_days", UNREAD_DAYS if history and value.get("retain_unread") is not True else 0)
+        if type(unread_days) is not int or not 0 <= unread_days <= 3650:
+            raise ValueError(f"source {source['id']} unread_days must be a whole number from 0 to 3650 (0 keeps posts until read)")
+        if unread_days and not history:
+            raise ValueError(f"source {source['id']} unread_days is only supported for feed history")
+        source["unread_days"] = str(unread_days)
         include_in_overview = value.get('include_in_overview', True)
         if not isinstance(include_in_overview, bool):
             raise ValueError(f"source {source['id']} include_in_overview must be a TOML boolean")
@@ -1224,6 +1233,29 @@ def load_sources(path: Path) -> list[dict[str, str]]:
         refresh_interval(source)
         sources.append(source)
     return sources
+
+
+def unread_day_limit(source: dict[str, str]) -> int:
+    """Days before an unread post is marked read; ad-hoc sources have no limit."""
+    return int(source.get("unread_days") or 0) if source["type"] in HISTORY_SOURCE_TYPES else 0
+
+
+def expire_unread(connection: sqlite3.Connection, source_id: str, days: int, now: float) -> int:
+    """Mark old unread posts read. The caller owns the transaction.
+
+    Age is the publication date, because some feeds list their whole archive on
+    every fetch. Undated posts age from when the feed last listed them. Saved
+    and hidden posts are left alone; nothing is deleted here.
+    """
+    if days <= 0:
+        return 0
+    cursor = connection.execute(
+        "UPDATE items SET read = 1 WHERE source_id = ? AND read = 0 AND saved = 0 AND hidden = 0 "
+        "AND COALESCE(queue_time, updated_at) < ?", (source_id, now - days * TODAY_SECONDS))
+    try:
+        return cursor.rowcount
+    finally:
+        cursor.close()
 
 
 def history_retains_unread(source: dict[str, str]) -> bool:
@@ -1802,7 +1834,7 @@ def finalize_prepared_metadata(connection: sqlite3.Connection, prepared: Prepare
 
 def cache_items(
     connection: sqlite3.Connection, source_id: str, items: list[dict[str, str]] | PreparedItems, retain_days: int = 0,
-    http_state: SourceRefresh | None = None, *, retain_unread: bool = True,
+    http_state: SourceRefresh | None = None, *, retain_unread: bool = True, unread_days: int = 0,
 ) -> None:
     if not isinstance(retain_unread, bool):
         raise ValueError("retain_unread must be a boolean")
@@ -1845,6 +1877,7 @@ def cache_items(
         feed_identity.split_history(connection, prepared, split_pages, timestamp_seconds, retired_feed_ids)
         # Upsert before pruning: conflicts preserve flags except the read flag
         # of a changed fixed-anchor publisher note. Save/hide remain explicit.
+        expire_unread(connection, source_id, unread_days, now)
         if retain_days:
             # Feed collection must not discard a story before it is reviewed.
             # Snapshot inputs (including Gmail) keep their membership semantics.
@@ -1955,7 +1988,7 @@ def commit_source_refresh(connection: sqlite3.Connection, source: dict[str, str]
         return False
     cache_items(connection, source["id"], update.items,
                 RSS_HISTORY_DAYS if source["type"] in HISTORY_SOURCE_TYPES else 0,
-                update, retain_unread=history_retains_unread(source))
+                update, retain_unread=history_retains_unread(source), unread_days=unread_day_limit(source))
     return True
 
 
@@ -5347,6 +5380,13 @@ def run_cached_ui(sources: list[dict[str, str]], cache: Path, restart_notice: Re
             author_mutes.apply(connection, source)
         backend = cache_backend.describe(connection)
         readonly=bool(connection.execute('PRAGMA query_only').fetchone()[0])
+        # Paused, failing and unchanged sources never import, so also expire at
+        # launch, before the first unread counts are taken.
+        expired = 0
+        if not readonly:
+            with connection:
+                now = time.time()
+                expired = sum(expire_unread(connection, source['id'], unread_day_limit(source), now) for source in sources)
         checkpoints = cache_backend.Checkpoints(connection) if not body_store.readonly_uri or readonly else None
         # Private :memory: caches have no thread-owned read-only URI. Preserve
         # their existing bounded-fixture search path; normal disk caches page.
@@ -5394,6 +5434,8 @@ def run_cached_ui(sources: list[dict[str, str]], cache: Path, restart_notice: Re
             if failed
             else "Cached content ready. Press r to refresh the selected source."
         )
+        if expired:
+            status = f"Marked {expired:,} old unread post{'s' if expired != 1 else ''} read (unread_days). " + status
         curses.wrapper(run_ui, sources, connection, status, body_store, queues, checkpoints, sidebar, restart_notice, writes)
     finally:
         if writes is not None:writes.close(2)

@@ -66,7 +66,7 @@ Useful options for a source:
 
 - `paused = true` stops fetching but keeps its cached posts readable.
 - `include_in_overview = false` keeps it out of Today and Unread.
-- `retain_unread = false` lets unread posts expire after 30 days. By default they stay until you read them.
+- `unread_days = 30` marks unread posts read this many days after publication. 30 is the default; `0` keeps them until you read them. Saved posts are never touched.
 
 The [reference](docs/REFERENCE.md) covers filters, topic collections, Gmail,
 local media, SEC filings and each built-in source.

@@ -217,7 +217,7 @@ class UnreadRetentionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config, cache = root / "config.toml", root / "cache.sqlite3"
-            config.write_text('[[sources]]\nid="protected"\ntype="rss"\nurl="https://fixture.invalid/protected"\n'
+            config.write_text('[[sources]]\nunread_days=0\nid="protected"\ntype="rss"\nurl="https://fixture.invalid/protected"\n'
                               '[[sources]]\nid="bounded"\ntype="rss"\nurl="https://fixture.invalid/bounded"\nretain_unread=false\n')
             with contextlib.closing(dashboard.open_cache(cache)) as connection:
                 with mock.patch.object(dashboard.time, "time", return_value=1000):
@@ -258,7 +258,7 @@ class UnreadRetentionTests(unittest.TestCase):
                 root = Path(directory)
                 config, cache = root / "config.toml", root / "cache.sqlite3"
                 config.write_text('[[sources]]\nid="feed"\ntitle="Feed"\ntype="rss"\nurl="https://fixture.invalid/feed"\n' +
-                                  ('' if protect else 'retain_unread=false\n'))
+                                  ('unread_days=0\n' if protect else 'retain_unread=false\n'))
                 with contextlib.closing(dashboard.open_cache(cache)) as connection, \
                      mock.patch.object(dashboard.time, "time", return_value=1000):
                     dashboard.cache_items(connection, "feed", [post("OLD_UNREAD")], retain_days=30)

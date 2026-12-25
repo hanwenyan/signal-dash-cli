@@ -47,18 +47,20 @@ class Source:
     kind: str
     retain_unread: bool
     reddit_url: str = ''
+    unread_days: int = 0
 
     def __post_init__(self):
         queue_handoff.Scope((self.policy,),False,0)
         if not self.policy.identity or not isinstance(self.kind,str) or not self.kind or type(self.retain_unread) is not bool:
             raise ValueError('invalid cache source identity/policy')
+        if type(self.unread_days) is not int or self.unread_days<0:raise ValueError('invalid unread age limit')
         if not isinstance(self.reddit_url,str) or self.reddit_url and not author_mutes.supports(self.mapping()):
             raise ValueError('only a supported Reddit address is needed by cache author jobs')
 
     def mapping(self):
         # No credentials, Gmail query/path, SEC contact, media paths or UI state.
         return {'id':self.policy.identity,'type':self.kind,'url':self.reddit_url,
-                'retain_unread':'True' if self.retain_unread else 'False'}
+                'retain_unread':'True' if self.retain_unread else 'False','unread_days':str(self.unread_days)}
 
 
 @dataclass(frozen=True)
@@ -81,7 +83,8 @@ class Catalog:
             source=configured[policy.identity]
             authors=tuple(filter_values(source.get('_configured_exclude_authors',source.get('exclude_authors','[]'))))
             result.append(Source(replace(policy,authors=authors),source['type'],
-                source.get('retain_unread','True')=='True',source.get('url','') if author_mutes.supports(source) else ''))
+                source.get('retain_unread','True')=='True',source.get('url','') if author_mutes.supports(source) else '',
+                int(source.get('unread_days') or 0)))
         return cls(tuple(result))
 
 

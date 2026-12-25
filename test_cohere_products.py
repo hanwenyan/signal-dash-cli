@@ -210,7 +210,7 @@ class CohereProductsTests(unittest.TestCase):
             root=Path(directory)
             config,cache=root/'config.toml',root/'cache.sqlite3'
             config.write_text('[[sources]]\nid="cohere"\ntitle="COHERE_FIXTURE"\n'
-                              'type="index"\nprovider="cohere-blog"\ngroup="AI labs & APIs"\n')
+                              'type="index"\nprovider="cohere-blog"\ngroup="AI labs & APIs"\nunread_days=0\n')
             bootstrap='''
 import dashboard,json
 from test_cohere_products import ROOT,PRODUCTS,base,extra

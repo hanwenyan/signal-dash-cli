@@ -32,7 +32,7 @@ PAGE = ('<html><body><nav><a href="/news/menu-only">Menu only</a></nav>'
 
 
 def configured():
-    return next(source for source in dashboard.load_sources(Path(dashboard.__file__).with_name('dashboard.toml'))
+    return next({**source, 'unread_days': '0'} for source in dashboard.load_sources(Path(dashboard.__file__).with_name('dashboard.toml'))
                 if source['id']=='xai-news')
 
 
