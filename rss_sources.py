@@ -220,17 +220,22 @@ def snapshot_digest(request_key: str, items: list[dict[str, str]]) -> str:
 
 
 def refuse_entity_expansion(payload: bytes) -> None:
-    """Refuse XML whose own entities could turn a small download into gigabytes.
+    """Refuse XML whose own declarations could turn a small download into gigabytes.
 
-    Entities can only be declared before the first element, so this stops there.
-    A short one that stands for a character stays allowed.
+    Declarations can only come before the first element, so this stops there. A
+    short entity that stands for a character stays allowed. A default attribute
+    value does not: the parser would copy it into every matching element.
     """
     parser, started = pyexpat.ParserCreate(), []
 
     def declared(_name, _parameter, value, *_):
         if value is not None and (len(value) > MAX_ENTITY_CHARS or re.search("&(?!#)|%", value)):
             raise ValueError("Feed declares expanding XML entities; keeping cached content")
-    parser.EntityDeclHandler = declared
+
+    def attribute(_element, _name, _type, default, _required):
+        if default is not None:
+            raise ValueError("Feed declares default XML attributes; keeping cached content")
+    parser.EntityDeclHandler, parser.AttlistDeclHandler = declared, attribute
     parser.StartElementHandler = lambda *_: started.append(True)
     try:
         for start in range(0, len(payload), XML_CHUNK_BYTES):

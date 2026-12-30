@@ -22,6 +22,7 @@ import author_mutes
 import brief
 import dashboard
 import phone_marks
+import rss_sources
 import source_groups
 import stories
 from cache_lease import CacheBusy, CacheLease
@@ -88,9 +89,8 @@ def article(row, source, body):
     if not source.startswith('Techmeme'):
         return row.get('url', '')
     links = {}
-    for url in html_links(body):
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme in ('http', 'https') and parts.hostname and not parts.hostname.endswith('techmeme.com'):
+    for url in filter(None, map(rss_sources.image_url, html_links(body))):  # Only well-formed web addresses.
+        if not urllib.parse.urlsplit(url).hostname.endswith('techmeme.com'):
             links.setdefault(url.partition('://')[2].rstrip('/'), url)
     # The author's or publisher's home page is the start of the article's own address.
     return next((url for bare, url in links.items()

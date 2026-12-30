@@ -11,6 +11,7 @@ import cell_text
 import dashboard
 import date_rules
 import image_http
+import phone_server
 import release_sources
 import rss_sources
 from test_dashboard import GridWindow
@@ -89,6 +90,20 @@ class FeedTests(unittest.TestCase):
         head = '<!DOCTYPE rss [<!ENTITY mdash "&#8212;"><!ENTITY amp "&#38;#38;">]>'
         item, = rss_sources.parse_feed(feed(head=head).replace(b'text', b'a&mdash;b &amp; c'))
         self.assertEqual(item['body'], 'a—b & c')
+
+    def test_default_attributes_are_refused_before_parsing(self):
+        for declared in ('CDATA "' + 'A' * 50000 + '"', 'CDATA #FIXED "x"', '(one|two) "one"'):
+            payload = feed(head=f'<!DOCTYPE rss [<!ATTLIST b x {declared}>]>')
+            for parse in (rss_sources.parse_feed, dashboard.parse_comment_feed, release_sources._claude_feed, release_sources._cohere_feed):
+                with self.subTest(declared=declared[:20], parse=parse.__name__), self.assertRaisesRegex(ValueError, 'default XML attributes'):
+                    parse(payload)
+        self.assertEqual(load(head='<!DOCTYPE rss [<!ATTLIST rss version CDATA #IMPLIED>]>')[0]['title'], 'Post')
+
+    def test_a_malformed_link_in_a_post_does_not_break_the_phone_page(self):
+        body = ('<a href="http://[bad/">x</a><a href="http://fixture.invalid:port/">x</a><a href="javascript:alert(1)">x</a>'
+                '<a href="https://www.techmeme.com/1">x</a><a href="https://fixture.invalid/story">x</a>')
+        self.assertEqual(phone_server.article({'url': FEED}, 'Techmeme', body), 'https://fixture.invalid/story')
+        self.assertEqual(phone_server.article({'url': FEED}, 'Techmeme', '<a href="http://[bad/">x</a>'), FEED)
 
     def test_a_date_without_a_weekday_counts(self):
         expected = date_rules.seconds('Wed, 30 Dec 2026 10:00:00 GMT')
