@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import sqlite3
 import struct
@@ -51,6 +52,7 @@ import financial_signals
 import financial_articles
 import model_signals
 import flag_writes
+import phone_marks
 import cache_jobs
 import ui_writes
 import hn_recovery
@@ -1132,16 +1134,16 @@ def materialize_video_thumbnail(url: str, directory: Path, run=None) -> str:
 
 
 def reddit_post_id(url: str) -> str:
-    parts = [part for part in urllib.parse.urlparse(url).path.split("/") if part]
     try:
+        parts = [part for part in urllib.parse.urlparse(url).path.split("/") if part]
         return parts[parts.index("comments") + 1]
     except (ValueError, IndexError):
         return ""
 
 
 def reddit_comment_id(url: str) -> str:
-    parts = [part for part in urllib.parse.urlparse(url).path.split("/") if part]
     try:
+        parts = [part for part in urllib.parse.urlparse(url).path.split("/") if part]
         comments_index = parts.index("comments")
         return parts[comments_index + 3] if len(parts) > comments_index + 3 else ""
     except ValueError:
@@ -1197,6 +1199,7 @@ def enrich_feed_items(items: list[dict[str, str]], url: str) -> list[dict[str, s
 
 def parse_comment_feed(payload: bytes) -> list[dict[str, object]]:
     atom = "{http://www.w3.org/2005/Atom}"
+    rss_sources.refuse_entity_expansion(payload)
     root = ET.fromstring(payload)
     comments: list[dict[str, object]] = []
     for entry in root.findall(atom + "entry"):
@@ -1252,6 +1255,7 @@ def reddit_access_token() -> str:
             "https://www.reddit.com/api/v1/access_token",
             {"Authorization": f"Basic {credentials}", "Content-Type": "application/x-www-form-urlencoded"},
             urllib.parse.urlencode({"grant_type": "client_credentials"}).encode(),
+            allow_redirects=False,  # A redirect would carry the credentials to another site.
         )
     )
     token = str(payload.get("access_token", ""))
@@ -1268,6 +1272,7 @@ def load_comments(post_id: str) -> list[dict[str, object]]:
             fetch_url(
                 f"https://oauth.reddit.com/comments/{post_id}?raw_json=1&sort=best",
                 {"Authorization": f"Bearer {token}"},
+                allow_redirects=False,
             )
         )
         if not isinstance(payload, list) or len(payload) < 2:
@@ -1330,16 +1335,42 @@ def video_command(
 
 
 WIDE_COLUMNS = 96
-MIN_COLUMNS = 44
-MIN_ROWS = 12
+MIN_COLUMNS = 30
+MIN_ROWS = 8
 
 
 def pane_layout(width: int) -> tuple[int, int]:
     if width < WIDE_COLUMNS:
         return 0, 0  # The focused pane takes the full terminal width.
     sources_end = min(26, max(20, width // 5))
-    items_end = sources_end + min(44, max(30, (width - sources_end) * 2 // 5))
+    items_end = sources_end + min(64, max(30, (width - sources_end) * 2 // 5))
     return sources_end, items_end
+
+
+def list_layout(source: dict[str, str], height: int) -> tuple[int, int]:
+    """(Lines per post, posts that fit) in the list pane. Health rows are short names."""
+    lines = 1 if source.get("view") == "health" else 2
+    return lines, max(1, (height - 4) // lines)
+
+
+def headline_lines(title: str, first: int, second: int) -> tuple[str, str]:
+    """Break a headline at a word, ending the second line with … when it is cut."""
+    lines = cell_text.wrap(title, max(1, first)) or ["Untitled"]
+    rest = " ".join(lines[1:])
+    if cell_text.cells(rest) > second:
+        rest = cell_text.clip(rest, max(0, second - 1)).rstrip() + "…"
+    return lines[0], rest
+
+
+def next_unread_index(items, after: int) -> int | None:
+    """The first unread post below this position. Rows already loaded answer without a query."""
+    peek = getattr(items, "cached_item", items.__getitem__)
+    for index in range(after + 1, len(items)):
+        if (row := peek(index)) is None:
+            return items.next_unread(index - 1)
+        if row.get("_read") != "1":
+            return index
+    return None
 
 
 def terminal_pixel_size(fd: int, cols: int, rows: int) -> tuple[int, int]:
@@ -1417,6 +1448,8 @@ def play_video(
             stdscr.addnstr(height - 2, 1, playing, width - 2, curses.A_DIM)
             controls = (" In video window or here: Space Pause/Resume   ←/→ Seek   q Stop and return "
                         if renderer == "native" else " Space Pause/Resume   ←/→ Seek   q Stop and return ")
+            if len(controls) > width and renderer == "kitty":
+                controls = " Space Pause  ←/→ Seek  q Stop "
             stdscr.addnstr(height - 1, 0, controls.ljust(width - 1), width - 1, curses.A_REVERSE)
             stdscr.refresh()
         else:
@@ -1619,6 +1652,8 @@ def activate_reader_action(item: dict[str, str], index: int) -> str:
     if not url:
         return "No link on this item."
     if READER_ACTIONS[index][0] == "open":
+        if not rss_sources.image_url(url):  # A feed can supply file:, javascript: or an option.
+            return "This link is not a web address. y copies it."
         return "Opened the original link." if webbrowser.open(url) else "Could not open a browser. y copies the link instead."
     if shutil.which("pbcopy"):
         subprocess.run(["pbcopy"], input=url.encode(), check=False)
@@ -1956,11 +1991,16 @@ def prompt_search(stdscr: curses.window) -> str | None:
 def controls_text(width: int, focus: str, item: dict[str, str], group_toggle: bool = False, author_available: bool = False, preview_mode: str = "post", undo_available: bool | str = False) -> str:
     if width < WIDE_COLUMNS:
         navigation = {'sources': '↑↓ Source  → Items', 'items': '← Back  ↑↓ Select  → Read',
-                      'preview': '← Items  ↑↓ Scroll'}[focus]
+                      'preview': '← Items  ↑↓ Scroll  n Next'}[focus]
         next_action = 'Space Group' if group_toggle else 'V GPU' if item.get('video') else '? Help'
         if undo_available:
             next_action = 'z Undo'
-        return f' {navigation}  {next_action}  q Quit '
+        controls = f' {navigation}  {next_action}  q Quit '
+        if len(controls) > width:  # The last cell stays empty. Drop words before keys.
+            controls = controls.replace('↑↓ Source', '↑↓').replace('↑↓ Select', '↑↓').replace('↑↓ Scroll', '↑↓')
+        if len(controls) > width:
+            controls = controls.replace(f'  {next_action}', '')
+        return controls
     action = 'Group' if group_toggle else {"sources": "Source", "items": "Select", "preview": "Scroll"}[focus]
     enter = "Enter Read" if item.get("_kind") == "health" else "Enter Open"
     parts = ["Tab/⇧Tab Pane" if width >= 120 else "Tab Pane", f"↑↓ {action}", enter, "/ Search", "f Filters", "i Health", "r Refresh", "? Help", "q Quit"]
@@ -1985,6 +2025,8 @@ def controls_text(width: int, focus: str, item: dict[str, str], group_toggle: bo
         optional.insert(0, "[] Images")
     if item.get("video") and not group_toggle:
         optional.append("v Video  V GPU")
+    if optional:
+        optional.append("n Next unread  c Caught up")
     for label in optional:
         candidate = parts[:-2] + [label] + parts[-2:]
         if len("  ".join(candidate)) + 2 <= width - 1:
@@ -2070,8 +2112,8 @@ def draw(
     selected_item = items[item_selected] if items else retained_item or {}
     tabs = '[AUTHOR FILTERS]' if author_panel is not None else reader_tabs(selected_item, preview_mode, source.get("type", ""))
     item_width = width - 4 if compact else items_end - sources_end - 3
-    health_list = source.get("view") == "health"
-    heading = list_heading(source, item_width, search_query, include_filtered)
+    back = "‹ " if compact else ""  # Tapping the heading goes back.
+    heading = back + list_heading(source, item_width - len(back), search_query, include_filtered)
     headers = [
         (1, source_width - 2, " SOURCES ", "sources"),
         (
@@ -2080,7 +2122,7 @@ def draw(
             f" {heading} ",
             "items",
         ),
-        (items_end + 2, width - items_end - 3, f" {tabs} ", "preview"),
+        (items_end + 2, width - items_end - 3, f" {back}{tabs} ", "preview"),
     ]
     for left, size, label, pane_focus in headers:
         if compact and focus != pane_focus:
@@ -2135,19 +2177,34 @@ def draw(
         style = (curses.A_REVERSE if focus == "sources" else curses.A_BOLD) if index == source_selected else curses.A_NORMAL
         stdscr.addnstr(row, 1, cell_text.pad(line, source_width - 2), source_width - 2, style)
 
-    item_start = source_groups.viewport_start(item_selected, len(items), visible, items_top)
-    list_rows = () if compact and focus != 'items' else items[item_start : item_start + visible]
-    for row, item in enumerate(list_rows, start=2):
-        index = item_start + row - 2
+    row_lines, listed = list_layout(source, height)
+    item_start = source_groups.viewport_start(item_selected, len(items), listed, items_top)
+    list_rows = () if compact and focus != 'items' else items[item_start : item_start + listed]
+    for index, item in enumerate(list_rows, start=item_start):
+        row = 2 + (index - item_start) * row_lines
         icons = item_status_icons(item)
         timestamp = (item.get("_health_age", "") if item.get("_kind") == "health"
                      else item.get("_brief_age") or relative_timestamp(item.get("published", "")))
-        title_width = max(1, item_width - len(icons) - len(timestamp) - (2 if timestamp else 1))
-        label = f"{icons} {cell_text.clip(item.get('title', 'Untitled'), title_width)}"
-        if timestamp:
-            label = cell_text.pad(label, item_width - len(timestamp) - 1) + " " + timestamp
+        timestamp = cell_text.clip(timestamp, 12)  # A date nobody could parse is shown as supplied.
         style = (curses.A_REVERSE if focus == "items" else curses.A_BOLD) if index == item_selected else curses.A_NORMAL
-        stdscr.addnstr(row, sources_end + 2, cell_text.pad(label, item_width), item_width, style)
+        if row_lines == 1:
+            label = f"{icons} {item.get('title', 'Untitled')}"
+            if timestamp:
+                label = cell_text.pad(label, item_width - len(timestamp) - 1) + " " + timestamp
+            stdscr.addnstr(row, sources_end + 2, cell_text.pad(label, item_width), item_width, style)
+            continue
+        indent = len(icons) + 1
+        # A single feed is already named above the list.
+        name = cell_text.clip(item.get("source", ""), max(8, item_width // 3)) if source.get("type") == "combined" else ""
+        detail = " · ".join(filter(None, (name, timestamp)))
+        room = item_width - indent - cell_text.cells(detail) - (1 if detail else 0)
+        first, second = headline_lines(item.get("title", ""), item_width - indent, room)
+        second = second if room > 0 else ""
+        stdscr.addnstr(row, sources_end + 2, cell_text.pad(f"{icons} {first}", item_width), item_width, style)
+        stdscr.addnstr(row + 1, sources_end + 2, cell_text.pad(" " * indent + second, item_width), item_width, style)
+        if detail:
+            stdscr.addnstr(row + 1, sources_end + 2 + item_width - cell_text.cells(detail), detail, len(detail),
+                           style if index == item_selected else curses.A_DIM)
 
     preview_width = width - items_end - 4
     empty_title = "Searching…" if search_pending else "Search unavailable" if search_error else "No matching items"
@@ -2209,15 +2266,18 @@ def draw(
 
     total=metadata_count if metadata_count is not None else len(items)
     position = f"{item_selected + 1}/{total}" if total else "0/0"
-    if not question and (warnings := warning_label(sources, width)):
-        status = f"{warnings} | {status}"
     status_left, status_room = 1, width - len(position) - 3
+    if not question and (warnings := warning_label(sources, width)):
+        # On a phone the message itself comes first.
+        if width >= 70 or len(warnings) + 3 + len(status) <= status_room:
+            status = f"{warnings} | {status}"
     if restart_notice:
         prefix = restart_notice + " | "
         size = min(len(prefix), status_room)
         stdscr.addnstr(height - 2, status_left, prefix, size, curses.A_BOLD)
         status_left, status_room = status_left + size, status_room - size
-    stdscr.addnstr(height - 2, status_left, status, status_room, curses.A_DIM)
+    # Error text can quote a server, so remove control characters.
+    stdscr.addnstr(height - 2, status_left, cell_text.clip(status, status_room), status_room, curses.A_DIM)
     stdscr.addnstr(height - 2, width - len(position) - 1, position, len(position), curses.A_DIM)
     controls = (' ↑↓ Select  Enter Mute/unmute  Esc Back  q Quit ' if author_panel is not None else
                 controls_text(width, focus, item, bool(sidebar and focus == 'sources' and source_selected in sidebar.children),
@@ -2246,7 +2306,8 @@ def help_lines(renderer: str) -> tuple[str, ...]:
         "Click              Focus/select or activate reader buttons",
         "Double-click item  Focus the selected item or play its video",
         "Mouse wheel        Scroll without changing selection",
-        "Compact window    Shows one pane at a time. Use ←/→ or Tab.",
+        "Compact window    One pane at a time: ←/→, h/l or Tab moves between them",
+        "Tap (compact)     Opens a source or post; ‹ goes back; footer labels work",
         "Shift-drag         Native Ghostty text selection",
         "← / → or h / l    Focus sources / items / reader",
         "→ in reader       Select Open / Copy; ← moves back",
@@ -2265,9 +2326,11 @@ def help_lines(renderer: str) -> tuple[str, ...]:
         "▣ image    ▶ video",
         "m                 Toggle read / unread",
         "s                 Toggle saved",
+        "n                 Next unread post, also from the reader",
+        "c                 Caught up: mark this post and all above it read",
         "M                 Mark everything in this view read (M again confirms)",
         "x                 Hide from the dashboard",
-        "z                 Undo the last hide or mark-all-read (this session)",
+        "z                 Undo the last hide, c or M (this session)",
         "o                 Always open the original link",
         "y                 Copy the complete original URL",
         "Images            Render automatically in the reader",
@@ -2415,7 +2478,8 @@ def _run_ui(
 
 
 ENTER_KEYS = (10, 13, curses.KEY_ENTER)
-ITEM_KEYS = tuple(map(ord, "msxaoyvVe[]"))  # Keys that act on the selected post.
+ITEM_KEYS = tuple(map(ord, "msxcaoyvVe[]"))  # Keys that act on the selected post.
+TAP_KEYS = {"←": curses.KEY_LEFT, "→": curses.KEY_RIGHT, "Space": ord(" "), "Enter": 10, "Esc": 27}
 
 
 class UiSession:
@@ -2432,6 +2496,7 @@ class UiSession:
         self.stdscr, self.sources, self.connection, self.body_store = stdscr, sources, connection, body_store
         self.queues, self.checkpoints, self.sidebar = queues, checkpoints, sidebar
         self.restart_notice, self.writes = restart_notice, writes
+        self.phone_inbox = phone_marks.Inbox(writes.path, writes, (source['id'] for source in sources)) if writes else None
         self.done = False
         self.start_terminal(cleanup)
         self.source_selected, self.item_selected, self.preview_scroll = 0, 0, 0
@@ -2519,7 +2584,9 @@ class UiSession:
             self.metadata=metadata_pages.Pages(self.body_store.readonly_uri,self.queues,deduplicate_items,pin=pin)
             cleanup.callback(self.metadata.close)
         self.hide_undo = HideUndo()
-        self.read_all = None  # (scope, frozen receipts, prompt) waiting for a confirming second M.
+        self.read_all = None  # (key and list, frozen receipts, prompt) waiting for the same key again.
+        self.marking = None  # (source, command) of the last c or M.
+        self.list_seen = None  # (list, newest cached row) when the user was last at its top.
         cleanup.callback(self.hide_undo.clear)
         self.search_results = (queue_search.QueueSearch(extract_text=search_body_text, deduplicate=deduplicate_items,
                                                       worker_factory=BackgroundWorker) if self.queues else ArchiveSearch())
@@ -2589,6 +2656,8 @@ class UiSession:
         self.resume_waiting_action()
         self.check_reader_address(retained_item)
         self.refresh_author_panel()
+        if self.item_selected == 0:
+            self.remember_list()
         reader_shown, prefetch_items = self.draw_view(retained_item)
         preview_failed_now = self.show_preview(reader_shown)
         self.prefetch_images(prefetch_items)
@@ -2647,6 +2716,8 @@ class UiSession:
 
     def receive_writes(self):
         for event in self.writes.poll():
+            if self.phone_inbox.finished(event):
+                continue
             command,effect=event.command,event.effect
             if isinstance(command,cache_jobs.RefreshBatch):
                 completed=effect.refreshes if effect is not None else tuple(
@@ -2678,6 +2749,12 @@ class UiSession:
                     self.status=event.message
             elif isinstance(command,cache_jobs.ReadAll):
                 if event.accepted and effect:self.hide_undo.remember(effect.targets,'read')
+                if (event.accepted and self.marking==(self.source['id'],command) and
+                        source_groups.is_unread_view(self.source.get('view',''))):
+                    # The marked posts leave this list. The same position would
+                    # now be further down, past posts that were never shown.
+                    self.item_selected,self.items_top,self.preview_scroll=0,None,0
+                    self.preview_mode,self.reader_action='post',-1
                 self.status=event.message
             elif isinstance(command,cache_jobs.Undo):
                 if event.accepted or effect is not None:
@@ -2787,6 +2864,8 @@ class UiSession:
     def poll_services(self):
         if self.restart_notice is not None:
             self.restart_notice.poll()
+        if self.phone_inbox is not None:
+            self.phone_inbox.poll(time.monotonic())
         if self.checkpoints:
             self.checkpoints.tick()
             if self.checkpoints.notice:
@@ -2994,7 +3073,7 @@ class UiSession:
         elif self.metadata is not None and self.metadata.supported(self.items) and not self.search_results.pending:
             if previous_selection and self.metadata_anchor is None:
                 self.metadata_anchor=self.source['id'],previous_selection,0
-            self.prepared=self.metadata.ensure(self.items,self.item_selected,max(1,self.stdscr.getmaxyx()[0]-4),self.writes.state.queue,
+            self.prepared=self.metadata.ensure(self.items,self.item_selected,list_layout(self.source,self.stdscr.getmaxyx()[0])[1],self.writes.state.queue,
                 previous=self.metadata_anchor[1] if self.metadata_anchor else None,
                 ticket=selected_ticket if previous_selection is selected_before_refresh else None,
                 shift=self.metadata_anchor[2] if self.metadata_anchor else 0,
@@ -3255,6 +3334,8 @@ class UiSession:
                 click_view=self.rendered_view
             if key != -1:
                 break
+            if self.phone_inbox is not None and not self.quitting:
+                self.phone_inbox.poll(time.monotonic())
             if self.writes and self.writes.writer.received.is_set():break
             if self.metadata_loading and not self.metadata_error:break
             source_results=self.worker.poll(limit=MAX_SOURCE_PENDING if self.writes else MAX_SOURCE_RESULTS_PER_TURN)
@@ -3365,11 +3446,11 @@ class UiSession:
         if self.writes and not self.admit_key(key, click_view):
             return
         if key in (ord('g'),ord('G'),ord('/')):self.metadata_anchor=None
-        if self.read_all is not None and key != ord('M'):
+        if self.read_all is not None and key != self.read_all[0][0]:
             self.read_all, self.status = None, 'Nothing marked read.'
         if key == ord('a') and self.author_panel is None:
             return self.open_author_panel()
-        if self.author_panel is not None and not self.author_panel_key(key):
+        if self.author_panel is not None and not self.author_panel_key(key, click_view):
             return
         if key in (ord('q'), 27):
             return self.quit()
@@ -3396,8 +3477,13 @@ class UiSession:
             self.focus, self.preview_mode, self.preview_scroll, self.reader_action = 'preview', 'post', 0, -1
             self.status = 'Choose an author action. Enter applies it; Esc returns without a change.'
 
-    def author_panel_key(self, key) -> bool:
+    def author_panel_key(self, key, click_view=None) -> bool:
         """Handle a key in the author panel. True means the key also acts on the feed."""
+        if isinstance(key, MouseEvent) and key.left_click and not key.shift and self.stdscr.getmaxyx()[1] < WIDE_COLUMNS:
+            if key.y <= 1:
+                key = 27  # The ‹ heading.
+            elif self.tap_controls(key, click_view):
+                return False
         if key in (27, ord('a')):
             self.focus, self.preview_mode, self.preview_scroll, self.reader_action = self.author_panel.bookmark
             self.author_panel = None
@@ -3470,29 +3556,40 @@ class UiSession:
             return self.scroll_pane(key, mouse_focus)
         if not key.left_click or key.shift:
             return
+        height, width = self.stdscr.getmaxyx()
+        compact = width < WIDE_COLUMNS
+        if compact and self.tap_controls(key, click_view):
+            return
         clicked_at = time.monotonic()
         double_clicked = self.last_click_position == (mouse_x, mouse_y) and clicked_at - self.last_click_at <= 0.35
         self.last_click_at, self.last_click_position = clicked_at, (mouse_x, mouse_y)
         self.focus = mouse_focus
         if self.focus != "preview":
             self.reader_action = -1
-        height, width = self.stdscr.getmaxyx()
         _, items_end = pane_layout(width)
         visible = height - 4
         if mouse_y == 0 and self.focus == "preview" and self.post_id:
-            comments_left = items_end + 11
+            comments_left = items_end + (13 if compact else 11)
             self.preview_mode = "comments" if comments_left <= mouse_x < comments_left + 8 else "post"
             self.preview_scroll = 0
             self.reader_action = -1
         elif 2 <= mouse_y < height - 2 and self.focus == "sources":
             if not self.click_source(mouse_x, mouse_y, visible):
                 return
+            if compact:  # One tap opens: selecting alone would change nothing on screen.
+                self.focus, self.status, self.last_click_position = "items", "Items focused.", None
+                return
         elif 2 <= mouse_y < height - 2 and self.focus == "items":
-            item_start = source_groups.viewport_start(self.item_selected, len(self.items), visible, self.items_top)
-            selected = item_start + mouse_y - 2
-            if selected < len(self.items):
+            row_lines, listed = list_layout(self.source, height)
+            item_start = source_groups.viewport_start(self.item_selected, len(self.items), listed, self.items_top)
+            offset = (mouse_y - 2) // row_lines
+            selected = item_start + offset
+            if offset < listed and selected < len(self.items):
                 self.item_selected = self.leave_item(self.item_selected, selected)
                 self.preview_scroll, self.preview_mode = 0, "post"
+                if compact:
+                    self.focus, self.last_click_position = "preview", None
+                    return
         elif self.focus == "preview" and mouse_y == height - 3 and self.item.get("url"):
             self.reader_action = reader_action_at(mouse_x, items_end + 2)
             if self.reader_action >= 0:
@@ -3502,6 +3599,27 @@ class UiSession:
             self.click_media_controls(mouse_x, mouse_y, width, height, click_view)
         if double_clicked:
             self.open_clicked()
+
+    def tap_controls(self, key, click_view) -> bool:
+        """On a one-pane screen the heading goes back and the footer labels work as buttons."""
+        height, width = self.stdscr.getmaxyx()
+        if key.y <= 1 and self.focus != "sources" and (key.x < 5 or self.focus == "items" or not self.post_id):
+            self.reader_action = -1
+            self.move_sideways(curses.KEY_LEFT)
+            return True
+        if key.y != height - 1:
+            return False
+        footer = self.stdscr.instr(height - 1, 0, width * 4).decode("utf-8", "replace")
+        label = next((match[0] for match in re.finditer(r"\S+(?: \S+)*", footer) if match.start() <= key.x < match.end()), "")
+        name = label.split(" ")[0]
+        pressed = TAP_KEYS.get(name) or (ord(name) if len(name) == 1 and name.isascii() else None)
+        if pressed is not None:
+            if pressed == curses.KEY_LEFT:
+                self.reader_action = -1
+            # Reuse the keyboard path. It refuses an action if another post has taken this one's place.
+            self.pending_key, self.pending_click_view = pressed, click_view
+            self.pending_target = self.input_target(self.source['id'], self.item) if self.writes else None
+        return True
 
     def scroll_pane(self, key, mouse_focus):
         wheel, self.pending_key = coalesce_sgr_wheel(self.input_reader, key, self.stdscr.getmaxyx()[1])
@@ -3518,8 +3636,9 @@ class UiSession:
             if near != start:
                 self.sources_top = near
         elif mouse_focus == 'items':
-            start = source_groups.viewport_start(self.item_selected, len(self.items), visible, self.items_top)
-            near = source_groups.viewport_start(self.item_selected, len(self.items), visible, start + wheel)
+            listed = list_layout(self.source, self.stdscr.getmaxyx()[0])[1]
+            start = source_groups.viewport_start(self.item_selected, len(self.items), listed, self.items_top)
+            near = source_groups.viewport_start(self.item_selected, len(self.items), listed, start + wheel)
             if near != start:
                 self.items_top = near
         else:
@@ -3782,6 +3901,22 @@ class UiSession:
         self.preview_mode = "post"
         self.reader_action = -1
 
+    def next_unread(self, key):
+        """Open the next unread post in the current pane, so the reader needs no trip back to the list."""
+        if self.source.get("view") == "health":
+            self.status = "Source health has no unread posts."
+            return
+        # From the source list, the selected post itself may be the first unread one.
+        index = next_unread_index(self.items, self.item_selected - (self.focus == "sources"))
+        if index is None:
+            self.status = "No unread posts below this one."
+            return
+        self.items_top = None
+        self.item_selected = self.leave_item(self.item_selected, index)
+        if self.focus == "sources":
+            self.focus = "items"
+        self.preview_scroll, self.preview_mode, self.reader_action = 0, "post", -1
+
     def next_pane(self, key):
         backward = key == getattr(curses, "KEY_BTAB", -1)
         self.focus, self.preview_mode = tab_target(self.focus, self.preview_mode, backward, bool(self.post_id))
@@ -3811,24 +3946,62 @@ class UiSession:
         if self.change_flag('read', mark_read):
             self.status = "Marked read." if mark_read else "Marked unread."
 
+    def list_scope(self):
+        return self.source['id'], self.search_query, self.include_filtered
+
+    def remember_list(self):
+        self.list_seen = self.list_scope(), self.connection.execute('SELECT MAX(rowid) FROM items').fetchone()[0] or 0
+
+    def some_unseen(self, targets) -> bool:
+        """Has this list changed above the user? Posts added since have higher rowids; updated posts keep theirs."""
+        if self.list_seen is None or self.list_seen[0] != self.list_scope():
+            return True
+        arrived = set(self.connection.execute('SELECT source_id, item_id FROM items WHERE rowid > ?', self.list_seen[1:]))
+        return any(target[:2] in arrived for target in targets)
+
+    def mark_listed(self, targets):
+        command = cache_jobs.ReadAll(targets)
+        if self.pending_action(command):
+            self.marking = self.source['id'], command
+
+    def ask_again(self, key, targets, where):
+        """Freeze and count these posts, so that any arriving before the second press stay unread."""
+        stories = len({(target[2] or target[:2]) for target in targets})
+        self.status = (f"{chr(key)} again marks {stories:,} post{'s' if stories != 1 else ''} read{where}. Any other key cancels."
+                  if self.stdscr.getmaxyx()[1] >= WIDE_COLUMNS else f"{chr(key)} again marks {stories:,} read.")
+        # A later status message replaces the question, so the key must ask again.
+        self.read_all = (key, self.list_scope()), targets, self.status
+
+    def confirmed(self, key) -> bool:
+        """Mark what the first press of this key counted."""
+        if self.read_all is None or (self.read_all[0], self.read_all[2]) != ((key, self.list_scope()), self.status):
+            return False
+        self.mark_listed(self.read_all[1])
+        self.read_all = None
+        return True
+
     def mark_all_read(self, key):
-        # Two presses: the first freezes and counts the rows now listed,
-        # so posts that arrive before the second are never marked unseen.
-        scope = self.source['id'], self.search_query, self.include_filtered
         if not self.writes or not hasattr(self.items, 'unread_targets'):
             self.status = 'Mark all read works in feed lists. Open a feed, topic or Unread first.'
-        elif self.read_all is not None and (self.read_all[0], self.read_all[2]) == (scope, self.status):
-            self.pending_action(cache_jobs.ReadAll(self.read_all[1]))
-            self.read_all = None
+        elif self.confirmed(key):
+            pass
         elif targets := self.items.unread_targets():
-            stories = len({(target[2] or target[:2]) for target in targets})
-            where = self.source['title'] + (f' matching /{self.search_query}' if self.search_query else '')
-            self.status = (f"M again marks {stories:,} post{'s' if stories != 1 else ''} read in {where}. Any other key cancels."
-                      if self.stdscr.getmaxyx()[1] >= WIDE_COLUMNS else f"M again marks {stories:,} read; other keys cancel.")
-            # A later status message replaces the question, so M must ask again.
-            self.read_all = scope, targets, self.status
+            self.ask_again(key, targets, f" in {self.source['title']}" + (f' matching /{self.search_query}' if self.search_query else ''))
         else:
             self.status = 'Nothing unread here.'
+
+    def catch_up(self, key):
+        """Mark the selected post and everything above it read; z undoes it."""
+        if not self.writes or not hasattr(self.items, 'unread_targets'):
+            self.status = 'c works in feed lists. Open a feed, topic or Unread first.'
+        elif self.confirmed(key):
+            pass
+        elif not self.items or not (targets := self.items.unread_targets(last=self.item_selected)):
+            self.status = 'Nothing unread from here up.'
+        elif self.some_unseen(targets):
+            self.ask_again(key, targets, ', some of them unseen')
+        else:
+            self.mark_listed(targets)
 
     def toggle_saved(self, key):
         if not self.items:
@@ -3969,10 +4142,10 @@ class UiSession:
         ord("h"): move_sideways, curses.KEY_LEFT: move_sideways, ord("l"): move_sideways, curses.KEY_RIGHT: move_sideways,
         ord("j"): move_vertically, curses.KEY_DOWN: move_vertically, ord("k"): move_vertically, curses.KEY_UP: move_vertically,
         ord("d"): page_down, ord(" "): page_down, ord("u"): page_up, ord("b"): page_up,
-        ord("g"): go_first, ord("G"): go_last,
+        ord("g"): go_first, ord("G"): go_last, ord("n"): next_unread,
         ord("\t"): next_pane, getattr(curses, "KEY_BTAB", -1): next_pane,
         10: enter, 13: enter, curses.KEY_ENTER: enter,
-        ord("m"): toggle_read, ord("M"): mark_all_read, ord("s"): toggle_saved, ord("x"): hide, ord("z"): undo,
+        ord("m"): toggle_read, ord("M"): mark_all_read, ord("c"): catch_up, ord("s"): toggle_saved, ord("x"): hide, ord("z"): undo,
         ord("o"): open_original, ord("y"): copy_link,
         ord("e"): toggle_media_size, ord("["): change_image, ord("]"): change_image,
         ord("v"): play_item, ord("V"): play_item, ord("t"): next_renderer,
@@ -4323,6 +4496,9 @@ def main() -> None:
             if any(source["type"] not in HISTORY_SOURCE_TYPES for source in sources):
                 parser.error("--refresh-once --source supports only rss, index, huggingface, and sec sources")
     try:
+        if not args.refresh_once and phone_marks.updating(args.cache):
+            print('The phone service is updating your feeds. Opening when it finishes…', flush=True)
+            phone_marks.wait_for_update(args.cache)
         with CacheLease(args.cache) as lease:
             if not args.refresh_once:
                 run_cached_ui(sources, args.cache, restart_notice,lease=lease)

@@ -57,7 +57,7 @@ class ResourceTests(unittest.TestCase):
 
 class UIWriteTests(unittest.TestCase):
     def exercise(self,*,action='s',delay=False,keys=None,captures=None,author=False,
-                 failure=False,writer_kind=None,details=None,width=180,capacity=8,key_hook=None):
+                 failure=False,writer_kind=None,details=None,width=180,capacity=8,key_hook=None,posts=None):
         owners=[]
         frames=[]
         commands=deque(keys or [curses.KEY_RIGHT,ord(action),ord('q')])
@@ -118,13 +118,15 @@ class UIWriteTests(unittest.TestCase):
         real_draw=dashboard.draw
         def draw(*args,**kwargs):
             value=real_draw(*args,**kwargs)
-            ready[0]=args[13].readable
+            # A one-pane window shows no reader until it is opened.
+            ready[0]=(args[13].readable or args[17] is not None or
+                      args[0].width<dashboard.WIDE_COLUMNS and args[7]!='preview')
             return value
         with tempfile.TemporaryDirectory(prefix='signal-dash-owned-ui-writes-') as directory, CacheLease(Path(directory)/'owned.sqlite3') as lease, \
              closing(dashboard.open_cache(Path(directory)/'owned.sqlite3')) as connection, closing(BodyStore(connection)) as bodies, ExitStack() as stack:
             path=Path(directory)/'owned.sqlite3'
             sources=[{'id':'a','title':'Owned','type':'rss','url':'https://www.reddit.com/r/owned/.rss'}]
-            dashboard.cache_items(connection,'a',[post('First',author='person'),post('Second',author='other')],30)
+            dashboard.cache_items(connection,'a',posts or [post('First',author='person'),post('Second',author='other')],30)
             store=stack.enter_context(closing(dashboard.make_queue_store(connection,sources,bodies)))
             sources[0]['_items']=store.rows(source_id='a',raw=True)
             sources[0]['_display_items']=store.rows(source_id='a')

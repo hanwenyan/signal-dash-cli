@@ -111,7 +111,7 @@ class ControllerTests(unittest.TestCase):
         read, text = self.run_keys(M, M, Q)
         self.assertEqual(read, [1, 1])
         self.assertTrue(any('M again marks 2 posts read in' in frame for frame in text))
-        self.assertTrue(any('Marked all read' in frame for frame in text))
+        self.assertTrue(any('read · z Undo' in frame for frame in text))
         self.assertEqual(self.run_keys(M, M, Z, Q)[0], [0, 0])
 
     def test_any_other_key_cancels(self):

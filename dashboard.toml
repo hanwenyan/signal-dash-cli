@@ -29,7 +29,7 @@ id = "hacker-news"
 group = "Daily brief"
 title = "Hacker News"
 type = "rss"
-url = "https://hnrss.org/frontpage?points=150&count=10"
+url = "https://hnrss.org/frontpage?points=300&count=10"
 
 # Direct announcements are not dependent on Reddit or an aggregator's picks.
 [[sources]]

@@ -36,6 +36,7 @@ class Frame:
 
 class Writes:
     def __init__(self,path,catalog,helpers,store,sources,view,*,pin=None,connect=None,max_pending=8,prepare=None):
+        self.path=path
         self.jobs=cache_jobs.Jobs(catalog,helpers)
         self.store,self.sources=store,{source['id']:source for source in sources}
         self.reader=queue_handoff.ReaderFrames(store)
@@ -205,8 +206,8 @@ class Writes:
                     elif command.flag=='read':message='Marked read.' if command.value else 'Marked unread.'
                     elif command.flag=='saved':message='Saved.' if command.value else 'Removed from saved.'
                     else:message='Hidden · z Undo hide' if command.value else 'Hide undone.'
-                elif effect.kind=='read-all':message='Marked all read · z Undo' if effect.count else 'Everything here was already read.'
-                elif effect.kind=='undo' and command.flag=='read':message='Mark all read undone.' if effect.count else 'Nothing left to restore.'
+                elif effect.kind=='read-all':message=self._marked_read(command,effect)
+                elif effect.kind=='undo' and command.flag=='read':message='Marked unread again.' if effect.count else 'Nothing left to restore.'
                 elif effect.kind=='undo':message='Hide undone. Existing filters still apply.' if effect.count else 'Nothing left to restore from that hide.'
                 elif effect.kind=='author':message=('Muted' if command.muted else 'Unmuted')+f' u/{command.author}. Saved posts stay visible.'
                 elif effect.kind=='refresh':message='Source refreshed.' if accepted else 'Source unchanged; cached items retained.'
@@ -226,6 +227,13 @@ class Writes:
                 self._deferred=None
             elif self.submit(self._deferred):self._deferred=None
         return events
+
+    @staticmethod
+    def _marked_read(command,effect):
+        # Count stories, as the M question does, not their duplicate rows.
+        changed=set(effect.targets)
+        stories=len({target[2] or target[:2] for target in command.targets if target[:2] in changed})
+        return f'Marked {stories:,} read · z Undo' if stories else 'Everything here was already read.'
 
     @contextmanager
     def frame(self):

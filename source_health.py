@@ -84,6 +84,8 @@ def warning_label(sources: list[dict[str, str]], width: int) -> str:
                    for source in active)
     if not warnings:
         return ""
+    if width < 70:  # A phone needs the room for the message itself.
+        return f"{warnings} warning{'s' if warnings != 1 else ''} · i"
     label = f"{warnings} source warning{'s' if warnings != 1 else ''}"
     worst = max(active, key=stalled_days)
     if width >= 120 and (days := stalled_days(worst)):

@@ -1420,10 +1420,42 @@ class QueueRows(Sequence):
         physical, combined = self.store.counts()
         return physical.get(self.source_id, (0, 0, 0, 0))[2] if self.source_id else combined[self.view][1]
 
-    def unread_targets(self, identities=None):
-        """Every unread row behind this view, duplicates included, as
-        (source, item, story) receipts. Compact columns only, no bodies."""
+    def next_unread(self, index):
+        """The position of the first row after index with an unread member, or None."""
         query = self.query_plan
+        cursor = self.store.connection.execute(
+            query.winners + f'SELECT number FROM (SELECT group_key, ROW_NUMBER() OVER (ORDER BY {query.order}) - 1 AS number '
+            'FROM winners) WHERE number > ? AND group_key IN (SELECT group_key FROM eligible WHERE read = 0) '
+            'ORDER BY number LIMIT 1', (*query.arguments, index))
+        try:
+            found = cursor.fetchone()
+        finally:
+            cursor.close()
+        return found[0] if found else None
+
+    def unread_identities(self, identities):
+        """The given row IDs whose merged row still has an unread member."""
+        query = self.query_plan
+        cursor = self.store.connection.execute(
+            query.base + ' SELECT ident FROM eligible WHERE ident IN (SELECT value FROM json_each(?)) '
+            'AND group_key IN (SELECT group_key FROM eligible WHERE read = 0)',
+            (*query.arguments, json.dumps(list(identities))))
+        try:
+            return {identity for identity, in cursor}
+        finally:
+            cursor.close()
+
+    def unread_targets(self, identities=None, *, last=None):
+        """Every unread row behind this view, duplicates included, as
+        (source, item, story) receipts. Compact columns only, no bodies.
+        last stops at that position in the list."""
+        query = self.query_plan
+        if last is not None:
+            cursor = self.store.connection.execute(*query.key_page(last + 1))
+            try:
+                identities = [row[0] for row in cursor]
+            finally:
+                cursor.close()
         sql, arguments = query.base + ' SELECT source_id, item_id, queue_story FROM eligible WHERE read = 0', query.arguments
         if identities is not None:
             sql += (' AND group_key IN (SELECT group_key FROM eligible WHERE ident IN '

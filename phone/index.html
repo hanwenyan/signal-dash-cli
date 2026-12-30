@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-look="calm">
+<head>
+<meta charset="utf-8">
+<title>Signal Dash</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Signal Dash">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+<script src="look.js"></script>
+</head>
+<body>
+<div id="clock"></div>
+<main id="list">
+  <header>
+    <div><h1 id="heading">Today</h1><p id="status">Loading…</p></div>
+    <button id="look" type="button" aria-expanded="false" aria-controls="looks">Look</button>
+  </header>
+  <div id="looks" role="radiogroup" aria-label="Look" hidden>
+    <button type="button" role="radio" data-look="calm">Calm</button>
+    <button type="button" role="radio" data-look="terminal">Terminal</button>
+  </div>
+  <p id="notice" hidden></p>
+  <div id="feed"></div>
+</main>
+
+<button id="newer" type="button" hidden></button>
+<button id="caught" type="button" hidden></button>
+<div id="toast" role="status" hidden><span></span><button type="button">Undo</button></div>
+
+<nav id="tabs" aria-label="Lists">
+  <button type="button" data-view="today">Today <span></span></button>
+  <button type="button" data-view="unread">Unread <span></span></button>
+  <button type="button" data-view="saved">Saved <span></span></button>
+</nav>
+
+<article id="reader" hidden tabindex="-1" aria-label="Post">
+  <div id="page"><div id="post"></div></div>
+  <footer>
+    <div id="links"></div>
+    <div class="bar">
+      <button type="button" id="back">Back</button>
+      <button type="button" id="save">Save</button>
+      <button type="button" id="unread">Mark unread</button>
+      <button type="button" id="next">Next</button>
+    </div>
+  </footer>
+</article>
+<script src="app.js" defer></script>
+</body>
+</html>

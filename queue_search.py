@@ -170,8 +170,13 @@ class MatchedRows(Sequence):
     def __len__(self):
         return len(self.identities)
 
-    def unread_targets(self):
-        return self.rows.unread_targets(self.identities)
+    def next_unread(self, index):
+        unread = self.rows.unread_identities(self.identities[index + 1:])
+        return next((position for position, identity in enumerate(self.identities[index + 1:], index + 1)
+                     if identity in unread), None)
+
+    def unread_targets(self, *, last=None):
+        return self.rows.unread_targets(self.identities if last is None else self.identities[:last + 1])
 
     def cached_item(self,index):
         if type(index) is not int or index<0 or self.rows.token!=self._token:return None
