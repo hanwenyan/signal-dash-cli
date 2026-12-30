@@ -1,10 +1,8 @@
 """Source admission/input budgets, queued force intent and safe result cleanup."""
-from collections import deque
 import contextlib
 import gc
 import json
 from pathlib import Path
-import queue
 import subprocess
 import sys
 import tempfile

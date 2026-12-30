@@ -118,6 +118,9 @@ baseline. It reports the Python and SQLite versions, checksums, refresh and
 playback regression results, and timings for reading and wheel navigation.
 It uses generated posts and an owned terminal session with zero feed requests.
 
+The shared Hacker News feed lists front-page posts with at least 300 points. Change
+`points` in its `url` to raise or lower that; posts already saved stay.
+
 Hacker News keeps HNRSS primary. If a canonical `https://hnrss.org/frontpage`
 feed times out or returns HTTP 500/502/503/504, the same background refresh may
 make one recovery request to HNRSS's public Algolia backend. It preserves the
@@ -1927,11 +1930,13 @@ configuration instead of the automatic local override.
 - `f`: show/hide posts matched by source noise filters; saved posts stay visible
 - `a`: open Reddit author filters; select with arrows, apply with `Enter`, return with `Esc`
 - `i`: inspect the selected source's health; press again to return to your story
+- `n`: open the next unread post below the selected one, in the list or in the reader
 - `s`: toggle saved; `m`: toggle read; `x`: hide
-- `M`: mark everything in this view read, after a second `M` confirms; `z`: undo the last hide or mark-all-read this session
+- `c`: mark the selected post and every post above it in this list read, duplicates included. If posts arrived above since you were last at the top, it asks first and a second `c` confirms
+- `M`: mark everything in this view read, after a second `M` confirms; `z`: undo the last hide, `c` or `M` this session
 - `o`: open the original link; `y`: copy its complete URL
 - `v` plays with the selected renderer. `V` opens the current video in a GPU window for this playback. `1`/`2`/`3` select Kitty, TCT or GPU. `t` cycles modes.
-- Windows from 44 to 95 columns show one pane at a time. Use Left/Right or Tab to navigate between sources, the list and the full-width reader. The wheel scrolls the visible pane and preserves the current selection.
+- Windows from 30 to 95 columns, including a phone terminal, show one pane at a time. Use Left/Right, `h`/`l` or Tab to navigate between sources, the list and the full-width reader. A tap or click opens a source or post, the `‹` heading goes back, and the footer labels work as buttons. The wheel scrolls the visible pane and preserves the current selection.
 - `r`: full refresh (bypasses HTTP validators); `?`: full help; `q`: quit
 
 Help is scrollable: use Up/Down or `j`/`k`, `u`/`d` to page, the wheel over
@@ -2304,7 +2309,7 @@ window focus, hardware-decoder use or smoothness on your display.
   its first statement took about 1.1 ms. These are warm-filesystem, owned-cache
   samples, not native input latency, cold-disk or process-RAM guarantees. Imports
   stay on the existing worker/writer path; unchanged snapshots still skip item
-  imports. See [implementation notes](../IMPROVEMENTS.md#preserve-publisher-identity-through-the-cache--october-16-2026).
+  imports.
 - Images render automatically through Ghostty's Kitty graphics support. A gallery
   toolbar shows **Prev**, **1/N**, **Next** and **Expand**; click its buttons or
   use `[`/`]` in the post reader to change images. End-of-gallery buttons are dim
@@ -2528,8 +2533,7 @@ products from those companies.
 Claude Code releases are software updates. Expert blogs and claude.dev articles
 are not replacements for personal X posts. The free expert RSS feeds add recent
 X coverage but cannot guarantee complete timelines, replies, threads or history.
-The remaining coverage and verification gaps are tracked in
-[IMPROVEMENTS.md](../IMPROVEMENTS.md).
+The remaining gaps are listed in [CHANGELOG.md](../CHANGELOG.md#known-gaps).
 
 ### Feed history
 
@@ -2784,8 +2788,7 @@ with no unreadable outcomes and verified 215 complete large-body displays.
 Both that run and a separate traced two-minute run closed all workers, returning
 to one thread, three descriptors and zero reported SQLite allocation. This is
 finite generated evidence, not an all-day leak guarantee or native/media proof.
-The refresh path still produced a 340 ms worst controller turn; detailed memory,
-tracing and attribution limits are in [IMPROVEMENTS.md](../IMPROVEMENTS.md#stress-the-large-reader-worker-in-longer-sessions--october-15-2026).
+The refresh path still produced a 340 ms worst controller turn.
 
 Add `--attribute` to record bounded operation timings, the session's worst
 key-to-draw turn, and the last 32 turns exceeding 50 ms. It covers source commits,
@@ -3710,6 +3713,55 @@ python3 -W error::ResourceWarning benchmarks/unread_pages.py --counts 5000 15000
 python3 -W error::ResourceWarning benchmarks/read_pages.py --counts 5000 15000 50000
 ```
 
+## Phone page
+
+`phone_server.py` reads the cache directly and shows Today, Unread and Saved.
+`--config`, `--cache` and `--port` work as you would expect.
+
+**One owner for writes.** Only the process holding `dashboard.sqlite3.lock` may
+write. When the lock is free, the service takes it for each mark and for a feed
+update every five minutes. When a dashboard is running, the service leaves the
+mark as a small file in `dashboard.sqlite3.marks/`, and the dashboard applies it
+through its normal write queue, usually within half a second. A file is deleted
+only after its mark is committed. If the dashboard starts during a feed update,
+it waits for the update to finish, at most 40 seconds.
+
+**Top stories** are ranked by `stories.py` with local rules and no AI service.
+Posts that share enough uncommon words become one story. A story ranks higher
+when several sources carry it, when it is a recognised development such as a
+model release, when it has many Hacker News points, or when its source seldom
+posts. One source cannot fill the list. Marking a story read also marks its
+other coverage read, and Undo restores exactly those posts.
+
+**Access.** The service listens on `127.0.0.1` only. It answers requests for
+`localhost` and `*.ts.net` names, refuses requests that Tailscale marks as coming
+from the public internet, and accepts marks only from its own page. Anyone who
+can use your Tailscale network can read the page, so do not share the computer
+with other people there. Sources of type `gmail` and `local` are never loaded.
+Pictures load from their publishers, as in any browser.
+
+**Without a connection** an open page keeps working. Lists carry the text of each
+post, except those over 4,000 characters, so posts still open. Marks are kept in
+the phone's browser and sent, in order, when the computer answers again. The page
+gives up on a request after 10 seconds and tries again every 20.
+
+The phone's browser stores the chosen look, the last Today list, your place in
+it, and any marks not sent yet. Nothing else is kept there.
+
+**When the computer is asleep** the app still opens, from a copy of the page kept
+on the phone, and shows the last Today list. This needs the HTTPS address. The
+copy is refreshed a few seconds after each opening, so a new version of the page
+appears the second time you open the app.
+
+HTTPS needs a certificate, so your computer's Tailscale name is listed in a
+public certificate log. The page itself stays private. To avoid the listing, use
+`tailscale serve --bg --http 80 8787` instead. Tailscale still encrypts the
+connection, but the app then opens only while the computer is awake.
+
+**Techmeme posts** open the article itself. A second button opens Techmeme.
+
+The page needs Safari 17.5 or later.
+
 ## Reddit access
 
 As of October 10, 2026, [Reddit's official changelog](https://support.reddithelp.com/hc/en-us/articles/54353370049684-Changelog-October-8-2026)
@@ -3848,7 +3900,7 @@ trial's worst delay reached 61.6 ms; not every trial was faster.
 These are finite owned SQLite/pipe/controller measurements, not native Ghostty
 paint, process RSS/CPU, live-provider, video or long-session proof. Durability,
 journal-version guards, complete bodies and existing source settings are
-unchanged. Earlier failed trials and evidence limits remain in IMPROVEMENTS.md.
+unchanged.
 
 ### Cold-page loading
 

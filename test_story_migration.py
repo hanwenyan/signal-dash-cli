@@ -19,7 +19,6 @@ import feed_identity
 import flag_writes
 from item_store import BodyReference, BodyStore, body_digest, item_body
 import queue_store
-import story_keys
 from test_story_urls import post
 from test_dashboard import TerminalHarness
 

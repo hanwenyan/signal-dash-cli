@@ -3,7 +3,6 @@ import contextlib
 import gc
 from datetime import date, timedelta
 import html
-import json
 from pathlib import Path
 import tempfile
 import unittest

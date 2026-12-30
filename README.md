@@ -28,18 +28,40 @@ news. Posts and your read, saved and hidden marks stay on your computer, in
 | `↑` `↓`, `j` `k` | Select or scroll |
 | `Enter` | Open the item, run a reader action or play video |
 | `/` | Search this view. `Esc` cancels, an empty search clears it |
+| `n` | Next unread post, also from the reader |
 | `m` | Mark read or unread |
+| `c` | Caught up: mark this post and everything above it read. Asks first if new posts arrived above |
 | `M` | Mark everything in this view read. Press `M` again to confirm |
 | `s`, `x` | Save, hide |
-| `z` | Undo the last hide or mark-all-read of this session |
+| `z` | Undo the last hide, `c` or `M` of this session |
 | `o`, `y` | Open the original link, copy it |
 | `f` | Show or hide posts matched by your filters |
 | `i` | Source health |
 | `r` | Refresh |
 | `?`, `q` | All controls, quit |
 
-The mouse works too. Moving to another item marks the previous one read.
-Windows narrower than 96 columns show one pane at a time.
+Each post takes two lines: the headline, then the rest of it with the source and
+age. The mouse works too. Moving to another item marks the previous one read.
+Windows narrower than 96 columns, such as a phone terminal, show one pane at a
+time: tap a source or post to open it, and tap `‹` to go back. The smallest size
+is 30×8.
+
+## On your phone
+
+`phone_server.py` serves the same posts as a web page made for a phone: the top
+stories of the day first, then everything else. Swipe right to mark read, swipe
+left to save, pull down to update. In an open post, swipe right to go back.
+**Look** switches between a calm and a terminal style.
+
+```bash
+./phone_server.py             # http://127.0.0.1:8787, this computer only
+tailscale serve --bg 8787     # HTTPS, your own Tailscale devices only
+```
+
+On the phone, open the `https://` address it prints in Safari, then Share, then
+Add to Home Screen. It runs beside the dashboard or without it, and updates the
+feeds while the dashboard is closed. Mail and local media are never served. See
+[the reference](docs/REFERENCE.md#phone-page).
 
 ## Add your own sources
 
@@ -97,7 +119,7 @@ python3 -m unittest
 ```
 
 [docs/REFERENCE.md](docs/REFERENCE.md) describes caching, paging, refresh limits
-and measurements. [IMPROVEMENTS.md](IMPROVEMENTS.md) is the change log.
+and measurements. [CHANGELOG.md](CHANGELOG.md) lists what changed and what is still missing.
 
 ## License
 

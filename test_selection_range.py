@@ -1,5 +1,4 @@
 """Native selection work must scale with its date prefix, not older history."""
-from contextlib import closing
 import math
 import unittest
 from unittest import mock

@@ -4,12 +4,10 @@ Real HTTP tests bind only an owned ephemeral loopback server. A test-only child
 bootstrap admits that exact fixture origin; the production worker has no
 private-address bypass flag. Restricted runners explicitly skip that fixture.
 """
-from contextlib import ExitStack
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import os
 from pathlib import Path
 import socket
 import signal
@@ -479,7 +477,7 @@ def http_ui_probe(*, navigation='arrows', quit_during_read=False, blocking_basel
             else:
                 terminal.select_source('json')
                 started = time.monotonic()
-                moves = b'\x1b[B' * 9 if navigation == 'arrows' else b'\x1b[<65;45;10M' * 3 + b'\x1b[<0;45;12M'
+                moves = b'\x1b[B' * 9 if navigation == 'arrows' else b'\x1b[<65;45;10M' * 3 + b'\x1b[<0;45;21M'
                 terminal.write(b'\t' + moves)
                 terminal.read_until(b'HTTP_BODY_009')
                 body_ms = (time.monotonic() - started) * 1000

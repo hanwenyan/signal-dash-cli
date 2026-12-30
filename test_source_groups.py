@@ -1,6 +1,5 @@
 """Source organization must not merge configuration, flags, or story bodies."""
 import contextlib
-import curses
 from pathlib import Path
 import tempfile
 import time
@@ -12,7 +11,6 @@ import queue_store
 import queue_search
 import source_groups
 from item_store import BodyStore, item_body
-from test_dashboard import GridWindow
 
 NOW = 1791676800
 SHARED = 'https://fixture.invalid/shared'

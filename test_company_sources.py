@@ -2,7 +2,6 @@
 import contextlib
 import io
 from pathlib import Path
-import time
 import tempfile
 import unittest
 from unittest import mock

@@ -1,21 +1,17 @@
 """Complete-frame backpressure and real-player controls, not native paint/FPS."""
 import base64
 import curses
-from contextlib import closing
-import fcntl
 import itertools
 import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import zlib
@@ -471,7 +467,7 @@ class RealBackpressureTests(UploadAssertions,unittest.TestCase):
                 terminal.write(b'q')
                 terminal.read_until(b'VIDEO_PLAYER_EXIT=0',timeout=3)
                 terminal.read_until(b'Returned from KITTY playback.')
-            terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;4M')
+            terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;5M')
             terminal.read_until(b'OWN_AFTER_BODY')
             terminal.write(b'q')
             self.assertEqual(terminal.wait(),0)

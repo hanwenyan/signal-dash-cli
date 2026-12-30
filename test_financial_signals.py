@@ -1,7 +1,6 @@
 """Cross-feed Finance is explainable, metadata-only and flag/scope safe."""
 import contextlib
 import curses
-import json
 from pathlib import Path
 import random
 import sqlite3

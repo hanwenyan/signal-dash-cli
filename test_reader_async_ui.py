@@ -119,7 +119,7 @@ finally:
                 time.sleep(.002)
             assert held.exists(), 'owned formatting gate was not reached'
             if mode == 'minimize':
-                fcntl.ioctl(terminal.master, dashboard.termios.TIOCSWINSZ, struct.pack('HHHH',10,80,0,0))
+                fcntl.ioctl(terminal.master, dashboard.termios.TIOCSWINSZ, struct.pack('HHHH',dashboard.MIN_ROWS-1,80,0,0))
                 os.kill(terminal.process.pid, signal.SIGWINCH)
                 terminal.read_until(b'Resize to at least')
             if mode in {'complete', 'retry'}:

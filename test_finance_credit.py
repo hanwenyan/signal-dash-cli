@@ -1,12 +1,10 @@
 """Credit financing is funding; generic API credit is not a Finance signal."""
 from contextlib import closing
-import json
 from pathlib import Path
 import random
 import sqlite3
 import tempfile
 import unittest
-from unittest import mock
 
 import dashboard
 import financial_signals

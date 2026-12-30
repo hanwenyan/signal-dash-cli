@@ -255,7 +255,7 @@ class ReadPageInputTests(unittest.TestCase):
         left = dashboard.pane_layout(width)[0] + 5
         keys, expected = {
             'keyboard': ('\x1b[C\x1b[Bq', 1),
-            'click': (f'\x1b[<0;{left};4Mq', 1),
+            'click': (f'\x1b[<0;{left};5Mq', 1),
             'wheel': (f'\x1b[<65;{left};5Mq', 0),
         }[gesture]
 

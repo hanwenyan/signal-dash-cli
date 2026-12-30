@@ -1,5 +1,5 @@
 """Opt-in generated-workload attribution must not change reads or retain data."""
-from contextlib import closing,redirect_stdout
+from contextlib import redirect_stdout
 import gc
 import io
 import json

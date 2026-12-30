@@ -3,7 +3,6 @@ import contextlib
 from pathlib import Path
 import time
 import unittest
-from unittest import mock
 
 import dashboard
 import feed_sources

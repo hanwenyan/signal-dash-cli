@@ -56,7 +56,7 @@ class AdaptivePreviewTests(unittest.TestCase):
 
     def test_normal_height_keeps_the_existing_slot_and_origin(self):
         pane = self.geometry(180, 40)
-        self.assertEqual((pane.left, pane.top, pane.display_cols, pane.display_rows), (73, 8, 52, 16))
+        self.assertEqual((pane.left, pane.top, pane.display_cols, pane.display_rows), (90, 8, 52, 16))
         self.assertEqual((pane.width_px, pane.height_px), (520, 320))
         expected = dashboard.preview_lines(self.item, 106)
         actual = dashboard.ReaderLayout().render(self.item, [], 'post', 106,

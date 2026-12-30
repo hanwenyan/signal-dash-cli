@@ -8,7 +8,6 @@ import unittest
 from unittest import mock
 
 import dashboard
-import feed_sources
 import financial_reports
 from item_store import BodyStore, item_body
 from test_dashboard import GridWindow, TerminalHarness

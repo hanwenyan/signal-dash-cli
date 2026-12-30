@@ -1,6 +1,5 @@
 """Atom URI bases must resolve without another request or resetting receipts."""
 from contextlib import closing
-import html
 import json
 import unittest
 from unittest import mock
@@ -9,7 +8,6 @@ import xml.etree.ElementTree as ET
 
 import dashboard
 import feed_urls
-import http_client
 import rss_sources
 import source_transport
 from test_http_cache import requests,response

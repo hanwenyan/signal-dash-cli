@@ -145,7 +145,7 @@ class VideoHandoffTests(unittest.TestCase):
         self.assertEqual(message, 'Returned from KITTY playback.')
         self.assertEqual(run.call_args.args[0][-1], str(self.path.resolve()))
         pane = run.call_args.args[1]
-        self.assertEqual((pane.left, pane.top, pane.display_cols, pane.display_rows), (73, 3, 106, 35))
+        self.assertEqual((pane.left, pane.top, pane.display_cols, pane.display_rows), (90, 3, 89, 35))
         self.assertEqual(run.call_args.kwargs, {})
         methods['endwin'].assert_not_called()
         self.assert_restored(methods, mouse, clear)
@@ -202,7 +202,7 @@ class VideoHandoffTests(unittest.TestCase):
         self.assert_restored(methods, mouse, clear)
 
     def test_undersized_terminal_does_not_launch(self):
-        message, run, methods, mouse, _ = self.play(size=(10, 80))
+        message, run, methods, mouse, _ = self.play(size=(dashboard.MIN_ROWS - 1, 80))
         self.assertIn('Resize', message)
         run.assert_not_called()
         methods['def_prog_mode'].assert_not_called()
@@ -227,7 +227,7 @@ class VideoHandoffTests(unittest.TestCase):
         window.clearok = lambda flag: None
         window.keypad = lambda flag: None
         window.clear = window.erase
-        window.addnstr(8, 72, 'OLD_ARTICLE_BODY', 50)
+        window.addnstr(8, 90, 'OLD_ARTICLE_BODY', 50)
         window.addnstr(8, 30, 'KEEP_ITEM_LIST', 30)
         window.addnstr(38, 1, 'OLD_STATUS_MESSAGE_THAT_IS_LONGER_THAN_THE_NEW_ONE', 100)
         captured = []
@@ -244,7 +244,7 @@ class VideoHandoffTests(unittest.TestCase):
              mock.patch.object(dashboard, 'run_video', side_effect=player):
             self.assertEqual(dashboard.play_video(window, str(self.path), 'kitty'), 'Returned from KITTY playback.')
         self.assertIn('KEEP_ITEM_LIST', captured[8])
-        self.assertTrue(all(not line[71:179].strip() for line in captured[2:38]))
+        self.assertTrue(all(not line[89:179].strip() for line in captured[2:38]))
         self.assertNotIn('OLD_STATUS', captured[38])
         self.assertIn('Space Pause/Resume', captured[39])
 
@@ -453,7 +453,7 @@ class RealLocalVideoTests(unittest.TestCase):
             self.assertIn(b'\x1b[?1006h', after)
             if renderer == 'tct':
                 self.assertIn(b'\x1b[?1049h', after, 'TCT did not restore the dashboard alternate screen')
-            terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;4M')
+            terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;5M')
             terminal.read_until(b'AFTER_VIDEO_BODY')
             terminal.write(b'q')
             self.assertEqual(terminal.wait(), 0)
@@ -463,11 +463,11 @@ class RealLocalVideoTests(unittest.TestCase):
                 origin = re.search(rb'\x1b\[(\d+);(\d+)[Hf]\x1b_Ga=T,f=24,s=(\d+),v=(\d+)([^;]*);', terminal.output)
                 self.assertIsNotNone(origin)
                 top, left, width, height = map(int, origin.groups()[:4])
-                self.assertEqual((top, left), (4, 74))
+                self.assertEqual((top, left), (4, 91))
                 self.assertLess(abs(width / height - 16/9), .02)
                 self.assertLessEqual(width, 640)
                 self.assertLessEqual(height, 360)
-                self.assertIn(b',c=106', origin.group(5))
+                self.assertIn(b',c=89', origin.group(5))
                 self.assertNotIn(b',r=', origin.group(5))
 
     def test_kitty_enter_starts_and_space_and_q_work(self):

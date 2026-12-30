@@ -28,7 +28,6 @@ if any(not 29 <= count <= 50000 for count in args.counts) or not 1 <= args.repet
 repo = args.repo.resolve()
 sys.path[:0] = [str(repo), str(repo / 'benchmarks')]
 import dashboard
-import queue_store
 from item_store import BodyStore
 from queue_counts import archive_digest, seed, NOW
 

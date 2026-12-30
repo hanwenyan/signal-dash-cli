@@ -68,6 +68,9 @@ class GridWindow:
     def refresh(self) -> None:
         pass
 
+    def instr(self, row: int, col: int, size: int) -> bytes:
+        return self.line(row)[col:].encode()[:size]
+
     def line(self, row: int) -> str:
         return "".join(character for character, _ in self.cells[row])
 

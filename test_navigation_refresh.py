@@ -75,8 +75,8 @@ class NavigationRefreshTests(unittest.TestCase):
                 x = dashboard.pane_layout(180)[0] + 4
                 commands = {
                     'j': [[ord('j')]],
-                    'click': [[*map(ord, f'\x1b[<0;{x};4M')]],
-                    'wheel': [[*map(ord, f'\x1b[<65;{x};3M\x1b[<0;{x};4M')]],
+                    'click': [[*map(ord, f'\x1b[<0;{x};5M')]],
+                    'wheel': [[*map(ord, f'\x1b[<65;{x};3M\x1b[<0;{x};5M')]],
                     'back': [ord('G'), [ord('k')]],
                     'late-hide': [[ord('j')], [ord('x')]],
                 }

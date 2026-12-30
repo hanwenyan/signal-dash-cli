@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
-import time
 import unittest
 import sys
 from unittest import mock
@@ -229,7 +228,7 @@ print('OWN_NOTICE_FINAL='+json.dumps(stats),flush=True)
                 terminal.read_until(b'OWN_COPY_READY')
                 terminal.write(b'\x1b[<64;45;10M\x1b[<0;45;3M')
                 terminal.read_until(b'OWN_WHEEL_UP_READY')
-                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;4M')
+                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;5M')
                 terminal.read_until(b'OWN_WHEEL_DOWN_READY')
                 terminal.write(b'r')
                 terminal.read_until(b'OWN_REFRESH_READY')

@@ -295,7 +295,7 @@ class NativeHeadlessPlayerTests(unittest.TestCase):
                 terminal.read_until(b'Returned from NATIVE playback.')
                 self.assertLess(time.monotonic()-started,2)
                 self.assertNotIn(b'\x1b_Ga=T,f=24',terminal.output)
-                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;4M')
+                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;5M')
                 terminal.read_until(b'OWN_AFTER_NATIVE')
                 terminal.write(b'q')
                 self.assertEqual(terminal.wait(),0)

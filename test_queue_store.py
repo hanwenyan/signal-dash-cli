@@ -1,13 +1,9 @@
 """Paged queues must preserve the existing list implementation's behavior."""
 
-import contextlib
 import curses
 import gc
 import json
 import random
-from pathlib import Path
-import tempfile
-import time
 import unittest
 import weakref
 from unittest import mock

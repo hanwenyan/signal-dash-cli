@@ -208,7 +208,8 @@ class UpdateQueueTests(unittest.TestCase):
         grid=GridWindow(180,24)
         with mock.patch.multiple(curses,ACS_HLINE=0,ACS_VLINE=0,create=True):
             dashboard.draw(grid,self.sources,selected,self.sources[selected]['_items'],0,0,'Fixture','items','post',[],sidebar=sidebar)
-        text='\n'.join(grid.line(row) for row in range(24))
+        edge=dashboard.pane_layout(180)[1]+2
+        text=' '.join(' '.join(grid.line(row)[edge:] for row in range(2,24)).split())
         self.assertIn('No unread cached updates',text)
         self.assertIn('not a complete-coverage guarantee',text)
 

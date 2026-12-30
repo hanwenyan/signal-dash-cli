@@ -301,7 +301,7 @@ class ReleaseRevisionMigrationTests(unittest.TestCase):
 
 class ReleaseRevisionTerminalTests(unittest.TestCase):
     def test_arrow_and_mouse_navigation_preserve_unseen_revision_and_render_its_own_body(self):
-        for motion in (b'\x1b[Cj', b'\x1b[<65;40;5M\x1b[<0;40;4M'):
+        for motion in (b'\x1b[Cj', b'\x1b[<65;40;5M\x1b[<0;40;5M'):
             with self.subTest(motion=motion), tempfile.TemporaryDirectory(prefix='signal-dash-revisions-') as directory:
                 root = Path(directory)
                 cache, config = root / 'cache.sqlite3', root / 'config.toml'

@@ -1,6 +1,5 @@
 """A source that has been failing for days is named, not only counted."""
 import unittest
-import urllib.error
 from unittest import mock
 
 import dashboard

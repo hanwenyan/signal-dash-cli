@@ -1,12 +1,10 @@
 """Funding currency formats stay native, metadata-only and scope safe."""
 from contextlib import closing
-import json
 from pathlib import Path
 import random
 import sqlite3
 import tempfile
 import unittest
-from unittest import mock
 
 import dashboard
 import financial_signals

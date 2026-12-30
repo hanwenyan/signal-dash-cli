@@ -4,7 +4,6 @@ import copy
 from dataclasses import FrozenInstanceError, replace
 import gc
 import hashlib
-import json
 from pathlib import Path
 import pickle
 import sqlite3

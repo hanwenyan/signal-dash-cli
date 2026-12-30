@@ -85,7 +85,7 @@ def priority_probe(*, navigation='arrows', return_to_first=False):
                 raise AssertionError('two local slow helpers did not start')
             terminal.select_source('json')
             started = time.perf_counter()
-            moves = b'\x1b[B' * 9 if navigation == 'arrows' else b'\x1b[<65;45;10M' * 3 + b'\x1b[<0;45;12M'
+            moves = b'\x1b[B' * 9 if navigation == 'arrows' else b'\x1b[<65;45;10M' * 3 + b'\x1b[<0;45;21M'
             terminal.write(b'\t' + moves)
             terminal.read_until(b'PRIORITY_BODY_009')
             body_ms = (time.perf_counter() - started) * 1000

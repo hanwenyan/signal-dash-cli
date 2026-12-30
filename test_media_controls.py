@@ -312,7 +312,7 @@ dashboard.main()
                 self.assertLessEqual(state['pending'], dashboard.MAX_IMAGES_PREFETCHED)
                 click('[Expand e]')
                 state = await_state(lambda row: row.get('rendered_expanded') is True)
-                self.assertEqual((state['pane'][-2], state['pane'][-1]), (106, 23))
+                self.assertEqual((state['pane'][-2], state['pane'][-1]), (89, 23))
                 prepared = state['prepared']
                 click('[Fit e]', expanded=True)
                 state = await_state(lambda row: row.get('rendered_expanded') is False)

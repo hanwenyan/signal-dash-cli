@@ -1,7 +1,6 @@
 """Explicit investment headlines use local metadata rules, never event inference."""
 from contextlib import closing
 import curses
-import json
 from pathlib import Path
 import random
 import sqlite3

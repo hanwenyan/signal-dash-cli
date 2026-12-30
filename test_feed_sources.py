@@ -1,5 +1,4 @@
 import contextlib
-import curses
 import json
 from pathlib import Path
 import tempfile

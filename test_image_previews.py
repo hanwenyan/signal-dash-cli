@@ -344,7 +344,7 @@ class PreviewNavigationTests(unittest.TestCase):
                     terminal.write(b'\x1b[B')
                     terminal.read_until(f'IMAGE_BODY_{index:03}'.encode())
                 terminal.read_until(b'controlled unavailable image')
-                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;16M')
+                terminal.write(b'\x1b[<65;45;10M\x1b[<0;45;23M')
                 terminal.read_until(b'IMAGE_BODY_013')
                 terminal.write(b'\x1b[A')
                 terminal.read_until(b'IMAGE_BODY_012')

@@ -11,7 +11,6 @@ from unittest import mock
 import weakref
 
 import author_mutes
-from author_panel import AuthorPanel
 import dashboard
 from item_store import BodyStore
 import queue_store

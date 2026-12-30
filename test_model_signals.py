@@ -175,7 +175,7 @@ class ModelQueueTests(unittest.TestCase):
                 self.assertIn('COPY LINK',window.line(29))
                 source={'id':'__ai-updates__','title':'AI updates','type':'combined','view':AI,'_items':[]}
                 dashboard.draw(window,[source],0,[],0,0,'Owned empty','items','post',None)
-                text='\n'.join(window.line(row) for row in range(2,29))
+                text=' '.join(' '.join(window.line(row)[edge+2:] for row in range(2,29)).split())
                 self.assertIn('can be wrong',text)
                 self.assertIn('Business & finance',text)
 
