@@ -103,7 +103,8 @@ class _Page(HTMLParser):
             or (self.provider in {"claude-api", "cohere-api"} and tag == "article")
             or (self.provider == "mistral-api" and tag == "main")
             or (self.provider == "xai-news" and tag == "body")
-            or (self.provider == "claude-product" and tag == "div" and attributes.get("data-hc-section") == "body")
+            or (self.provider == "claude-product" and tag == "main")
+            or (self.provider == "modelstudio-models" and tag == "article" and "markdown-body" in attributes.get("class", "").split())
         )
         node = None
         if scope or (parent is not None and not hidden and tag not in _VOID):
@@ -126,9 +127,9 @@ class _Page(HTMLParser):
         self.stack.append((tag, node, hidden))
 
     def handle_endtag(self, tag: str) -> None:
-        if (self.provider == 'claude-product' and self.root is not None and not self.root_closed
+        if (self.provider in {'claude-product', 'modelstudio-models'} and self.root is not None and not self.root_closed
                 and tag not in _VOID and (not self.stack or self.stack[-1][0] != tag)):
-            raise ValueError('Claude product article is incomplete or unbalanced; keeping cached content')
+            raise ValueError('page is incomplete or unbalanced')
         if tag == "script" and self.json_parts is not None:
             self.schemas.append("".join(self.json_parts))
             self.json_parts = None
@@ -821,7 +822,7 @@ def _claude_feed(payload: bytes) -> list[dict[str, str]]:
         normalized_anchor = re.sub(r'(\d)(?:st|nd|rd|th)(?=-)', r'\1', anchor)
         normalized_date = re.sub(r'(\d)(?:st|nd|rd|th)(?=-)', r'\1', date_anchor)
         legacy_anchor = re.fullmatch(re.escape(normalized_date) + r'(?:-[1-9][0-9]*)?', normalized_anchor)
-        named_anchor = (re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)+', anchor)
+        named_anchor = (re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', anchor)
                         and not any(re.match(month.casefold() + r'-\d', anchor) for month in _MONTHS))
         if (fields["link"] != url or fields["guid"] != url or not _ANCHOR.fullmatch(anchor)
                 or not (legacy_anchor or named_anchor)):
@@ -863,7 +864,7 @@ def _cohere_feed(payload: bytes) -> list[dict[str, str]]:
             fields[name] = value
         url = fields["link"]
         if (not re.fullmatch(r"https://docs\.cohere\.com/v2/changelog/[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", url)
-                or fields["guid"] != url):
+                or not re.fullmatch(re.escape(url) + r"(?:#pages/changelog/[A-Za-z0-9_.-]{1,200})?", fields["guid"])):
             raise ValueError("Cohere release note lacks its official permalink")
         title = _clean(_plain_note(fields["title"]))
         if not title or len(title) > 2000:
@@ -923,6 +924,15 @@ class _MiniMaxCardHeader(HTMLParser):
         raise ValueError('MiniMax model note has an invalid Card opening tag')
 
 
+_QUOTED_CARD = re.compile(r'> \[card\] \[(.+)\]\(([^()\s]+)\)')
+
+
+def _unquote(line: str) -> str:
+    """One line of a quoted Card as plain text, without Markdown emphasis or escapes."""
+    text = html.unescape(line.removeprefix('>')).strip().replace('**', '')
+    return re.sub(r'\\(?=[!-/:-@\[-`{-~]|$)', '', text).rstrip()
+
+
 def _minimax_model_link(value: str) -> str:
     if not value or len(value) > 2048 or any(ord(char) <= 32 or 127 <= ord(char) <= 159 for char in value):
         raise ValueError('MiniMax model note lacks a valid publisher link')
@@ -944,14 +954,15 @@ def _minimax_model_link(value: str) -> str:
             raise ValueError
     except ValueError:
         raise ValueError('MiniMax model note lacks a valid publisher link') from None
-    return urlunsplit(('https', link.hostname, link.path.rstrip('/'), '', link.fragment))
+    return urlunsplit(('https', link.hostname, link.path.rstrip('/').removesuffix('.md'), '', link.fragment))
 
 
 def _minimax_models_markdown(text: str) -> list[dict[str, str]]:
     """Read the complete advertised catalogue, preserving imprecise months.
 
-    Date headings own one or more complete Cards. Fenced wrapper examples are
-    literal body text; outside instructions/navigation never become an excerpt.
+    Date headings own one or more complete Cards, as tags or as Markdown
+    quotes. Fenced wrapper examples are literal body text; outside
+    instructions/navigation never become an excerpt.
     Publisher order is retained: month-only dates cannot be ordered as instants.
     """
     if len(text) > 1024 * 1024 or any(ord(char) < 32 and char not in '\n\r\t'
@@ -961,9 +972,51 @@ def _minimax_models_markdown(text: str) -> list[dict[str, str]]:
     page_seen, section_count = False, 0
     date = None
     active = None
-    fence = ''
+    fence, quoted = '', False
+
+    def start(title, href):
+        title = _clean(title)
+        if not title or len(title) > 2000:
+            raise ValueError('MiniMax model note lacks a readable title')
+        return title, _minimax_model_link(href)
+
+    def finish():
+        nonlocal active, blocks, section_count, quoted
+        title, link = active
+        body = '\n'.join(blocks).strip()
+        if not body:
+            raise ValueError('MiniMax model note lacks a readable excerpt')
+        published, period, label = date
+        identity = hashlib.sha256(json.dumps(
+            [published or period, title, link, body], ensure_ascii=False).encode()).hexdigest()
+        note = ('Official model-release catalogue; edited notes appear as new revisions. '
+                'Open original for the linked announcement or documentation. No linked pages or media are downloaded.')
+        if len(body) > MAX_NOTE_CHARS:
+            body = body[:MAX_NOTE_CHARS].rsplit(' ', 1)[0] + '…'
+            note = 'Model excerpt shortened; open original for the complete update. ' + note
+        precision = ('Publisher release day: ' + label + ' (no time supplied).' if published else
+                     'Publisher release period: ' + label + ' (month only; day and time not supplied).')
+        result.append({'id': 'minimax-models:' + identity, 'title': title[:180], 'published': published,
+                       'url': link, 'body': html.escape(precision + '\n\n' + body + '\n\n' + note),
+                       '_kind': 'release-note', '_release_scope': 'model', '_release_period': period,
+                       '_date_basis': 'publisher date' if published else 'publisher month'})
+        if len(result) > MAX_DATED_NOTES:
+            raise ValueError('MiniMax model catalogue exceeds supported update count')
+        active, blocks, section_count, quoted = None, [], section_count + 1, False
+
     for raw in text.splitlines():
         line = raw.strip()
+        card = None if fence else _QUOTED_CARD.fullmatch(line)
+        if quoted and (card or not line.startswith('>')):
+            finish()
+        if quoted:
+            blocks.append(_unquote(line))
+            continue
+        if card:
+            if date is None or active is not None:
+                raise ValueError('MiniMax model catalogue has an incomplete or misplaced Card')
+            active, blocks, quoted = start(_unquote(card[1]), card[2]), [], True
+            continue
         if fence:
             if active is not None:
                 blocks.append(raw)
@@ -992,34 +1045,11 @@ def _minimax_models_markdown(text: str) -> list[dict[str, str]]:
             parser.feed(line)
             parser.close()
             attrs = parser.attrs or {}
-            title = _clean(attrs.get('title', ''))
-            if not title or len(title) > 2000:
-                raise ValueError('MiniMax model note lacks a readable title')
-            active, blocks = (title, _minimax_model_link(attrs.get('href', ''))), []
+            active, blocks = start(attrs.get('title', ''), attrs.get('href', '')), []
         elif line.lower() == '</card>':
             if active is None or date is None:
                 raise ValueError('MiniMax model catalogue has an unmatched Card close')
-            title, link = active
-            body = '\n'.join(blocks).strip()
-            if not body:
-                raise ValueError('MiniMax model note lacks a readable excerpt')
-            published, period, label = date
-            identity = hashlib.sha256(json.dumps(
-                [published or period, title, link, body], ensure_ascii=False).encode()).hexdigest()
-            note = ('Official model-release catalogue; edited notes appear as new revisions. '
-                    'Open original for the linked announcement or documentation. No linked pages or media are downloaded.')
-            if len(body) > MAX_NOTE_CHARS:
-                body = body[:MAX_NOTE_CHARS].rsplit(' ', 1)[0] + '…'
-                note = 'Model excerpt shortened; open original for the complete update. ' + note
-            precision = ('Publisher release day: ' + label + ' (no time supplied).' if published else
-                         'Publisher release period: ' + label + ' (month only; day and time not supplied).')
-            result.append({'id': 'minimax-models:' + identity, 'title': title[:180], 'published': published,
-                           'url': link, 'body': html.escape(precision + '\n\n' + body + '\n\n' + note),
-                           '_kind': 'release-note', '_release_scope': 'model', '_release_period': period,
-                           '_date_basis': 'publisher date' if published else 'publisher month'})
-            if len(result) > MAX_DATED_NOTES:
-                raise ValueError('MiniMax model catalogue exceeds supported update count')
-            active, blocks, section_count = None, [], section_count + 1
+            finish()
         elif active is not None:
             if line.startswith('# ') or line.lower().startswith(('</card', '<card')):
                 raise ValueError('MiniMax model catalogue has a malformed Card boundary')
@@ -1030,6 +1060,8 @@ def _minimax_models_markdown(text: str) -> list[dict[str, str]]:
             page_seen = True
         elif line.startswith('#') or line.lower().startswith(('</card', '<card')):
             raise ValueError('MiniMax model catalogue has an unrecognized section')
+    if quoted:
+        finish()
     if not page_seen or date is None or not section_count or active is not None or fence:
         raise ValueError('MiniMax model catalogue lacks a complete recognizable collection')
     return result

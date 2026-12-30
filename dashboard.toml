@@ -113,7 +113,7 @@ type = "index"
 provider = "codex-updates"
 refresh_minutes = 60
 
-# Product/Cowork workflow notes, separate from Claude API and Code releases.
+# The public Claude changelog: apps, Claude Code and API, in short posts.
 [[sources]]
 id = "claude-product"
 group = "Workflows & ideas"

@@ -1,26 +1,29 @@
-"""Text-only Claude product notes, using supplied dates rather than fetch time.
+"""The public Claude changelog: short posts, using supplied dates rather than fetch time.
 
-This is a dated help article, not a stable RSS contract. A changed/partial
-structure fails the whole snapshot so the last good cache stays readable.
+The page has a summary for each of the newest posts but no stable contract. If
+it changes shape, the official feed still supplies the headlines.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import html
-import json
 import re
 from urllib.parse import urljoin, urlsplit
 
-from release_sources import _Node, _Page
+import date_rules
+from release_sources import _date, _Node, _Page
+import rss_sources
 
-URL = 'https://support.claude.com/en/articles/12138966-release-notes'
-PARSER_VERSION = '1'
+URL = 'https://claude.com/changelog'
+FEED_URL = URL + '/rss.xml'
+PARSER_VERSION = '2'
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 MAX_NOTES = 500
 _MONTHS = {name: index for index, name in enumerate(
     'January February March April May June July August September October November December'.split(), 1)}
 _MONTH = re.compile(r'([A-Za-z]+) (\d{4})')
 _DAY = re.compile(r'([A-Za-z]+) (\d{1,2}), (\d{4})')
-_ANCHOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}')
+_DAY = re.compile(r'([A-Z][a-z]{2}) (\d{1,2}), (\d{4})')
+_SLUG = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,199}')
 _BLOCKS = {'p', 'pre', 'ul', 'ol', 'table', 'blockquote', 'h4', 'h5', 'h6'}
 _FORMATTING = _BLOCKS | {'li', 'b', 'strong', 'i', 'em', 'code', 'tr', 'td', 'th'}
 _OMIT = {'script', 'style', 'noscript', 'template', 'nav', 'aside', 'footer',
@@ -77,9 +80,45 @@ def _blocks(node):
                 yield from _blocks(child)
 
 
+def _item(url, title, published, body, basis):
+    slug = url.removeprefix(URL + '/')
+    if url == slug or not _SLUG.fullmatch(slug):
+        raise ValueError('Claude changelog post lacks its official link; keeping cached content')
+    if not title or len(title) > 2000:
+        raise ValueError('Claude changelog post lacks a readable title; keeping cached content')
+    # The title alone decides whether a post is new to the reader. Otherwise a
+    # switch between the page and its feed would mark every post unread again.
+    return {'id': 'claude-product:' + slug, 'title': title[:180], 'published': published, 'url': url,
+            'body': body or '<p>The changelog gives only this headline here. Open original to read the post.</p>',
+            '_kind': 'release-note', '_release_scope': 'product', '_date_basis': basis,
+            '_note_digest': hashlib.sha256(title.encode()).hexdigest()}
+
+
+def _collection(items):
+    if not items or len(items) > MAX_NOTES or len({item['id'] for item in items}) != len(items):
+        raise ValueError('Claude changelog lacks a supported collection of separate posts; keeping cached content')
+    return items
+
+
+def _post(post):
+    links = [_link(node.attrs.get('href')) for heading in post.nodes() if heading.tag == 'h2'
+             for node in heading.nodes() if node.tag == 'a']
+    titles = [_clean(_text(node)) for node in post.nodes() if node.tag == 'h2']
+    days = {match[0]: match for node in post.nodes() if node.tag == 'span' and (match := _DAY.fullmatch(_clean(_text(node))))}
+    if len(links) != 1 or len(titles) != 1 or len(days) != 1:
+        raise ValueError('Claude changelog post lacks one title, link and day; keeping cached content')
+    try:
+        published = _date(*days.values())
+    except ValueError:
+        raise ValueError('Claude changelog post has an invalid day; keeping cached content') from None
+    summary = [node for node in _blocks(post) if isinstance(node, _Node) and node.tag in _BLOCKS and _clean(_text(node))]
+    return _item(links[0], titles[0], published, '\n'.join(map(_render, summary)), 'publisher calendar day')
+
+
 def parse_updates(payload, *, check=None):
+    """The newest posts with their summaries, from the changelog page."""
     if len(payload) > MAX_PAGE_BYTES:
-        raise ValueError('Claude product notes exceed 2 MiB; keeping cached content')
+        raise ValueError('Claude changelog exceeds 2 MiB; keeping cached content')
     parser = _Page('claude-product')
     try:
         text = payload.decode('utf-8')
@@ -89,70 +128,25 @@ def parse_updates(payload, *, check=None):
             parser.feed(text[offset:offset + 16 * 1024])
         parser.close()
     except ValueError:
-        raise ValueError('Claude product HTML is invalid or exceeds its format limits; keeping cached content') from None
-    root = parser.root
-    if root is None or not parser.root_closed or sum(node.tag == 'article' for node in root.nodes()) != 1:
-        raise ValueError('Claude product notes lack one complete article body; keeping cached content')
-    result, seen_days, seen_anchors = [], set(), set()
-    month = heading = None
-    published = ''
-    blocks = []
-    recognized_headings = 0
+        raise ValueError('Claude changelog HTML is invalid or exceeds its format limits; keeping cached content') from None
+    if parser.root is None or not parser.root_closed:
+        raise ValueError('Claude changelog lacks one complete page body; keeping cached content')
+    items = []
+    for node in parser.root.nodes():
+        if node.tag == 'article' and 'data-post' in node.attrs:
+            if check is not None:
+                check()
+            items.append(_post(node))
+    return _collection(items)
 
-    def finish():
-        if heading is None:
-            return
-        readable = [text for node in blocks if (text := _clean(_text(node)))]
-        if not readable:
-            raise ValueError('Claude product update lacks readable text; keeping cached content')
-        title = readable[0][:180]
-        body = '\n'.join(_render(node) for node in blocks).strip()
-        digest = hashlib.sha256(json.dumps([title, body], ensure_ascii=False).encode()).hexdigest()
-        result.append({'id': 'claude-product:' + published, 'title': title, 'published': published,
-                       'url': URL + '#' + heading.attrs['id'], 'body': body,
-                       '_kind': 'release-note', '_release_scope': 'product',
-                       '_date_basis': 'publisher calendar day', '_note_digest': digest})
-        if len(result) > MAX_NOTES:
-            raise ValueError('Claude product notes exceed 500 updates; keeping cached content')
 
-    for number, node in enumerate(_blocks(root)):
-        if check is not None and number % 16 == 0:
-            check()
-        tag = node.tag if isinstance(node, _Node) else ''
-        if tag in {'h2', 'h3'}:
-            recognized_headings += 1
-            finish()
-            heading, blocks = None, []
-            label = _clean(_text(node))
-            if tag == 'h2':
-                match = _MONTH.fullmatch(label)
-                if match is None or match[1] not in _MONTHS:
-                    raise ValueError('Claude product month is not recognized; keeping cached content')
-                month = int(match[2]), _MONTHS[match[1]]
-                continue
-            match = _DAY.fullmatch(label)
-            anchor = node.attrs.get('id', '')
-            if match is None or match[1] not in _MONTHS or not _ANCHOR.fullmatch(anchor):
-                raise ValueError('Claude product update lacks a dated section link; keeping cached content')
-            year, month_number, day = int(match[3]), _MONTHS[match[1]], int(match[2])
-            if month != (year, month_number):
-                raise ValueError('Claude product day disagrees with its month; keeping cached content')
-            try:
-                published = datetime(year, month_number, day).date().isoformat()
-            except ValueError:
-                raise ValueError('Claude product day is invalid; keeping cached content') from None
-            if published in seen_days or anchor in seen_anchors:
-                raise ValueError('Claude product notes repeat a day or section link; keeping cached content')
-            seen_days.add(published)
-            seen_anchors.add(anchor)
-            heading = node
-        elif heading is not None:
-            blocks.append(node)
-        elif _clean(_text(node)):
-            raise ValueError('Claude product notes have undated text; keeping cached content')
-    finish()
-    if not result or recognized_headings != sum(node.tag in {'h2', 'h3'} for node in root.nodes()):
-        raise ValueError('Claude product notes have unrecognized sections; keeping cached content')
-    if check is not None:
-        check()
-    return result
+def parse_headlines(payload, *, check=None):
+    """The same posts from the official feed, which has no summaries."""
+    items = []
+    for record in rss_sources.parse_feed(payload, check=check):
+        stamp = date_rules.seconds(record['published'])
+        if stamp is None:
+            raise ValueError('Claude changelog feed has a post without a valid date; keeping cached content')
+        day = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat()
+        items.append(_item(record['url'], _clean(record['title']), day, '', 'publisher RSS date'))
+    return _collection(items)

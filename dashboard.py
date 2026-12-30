@@ -582,7 +582,7 @@ def fetch_source_metadata(
     source: dict[str, str], url: str, headers: dict[str, str] | None = None,
     response_metadata: dict[str, str] | None = None,
 ) -> bytes:
-    options: dict[str, object] = {"max_bytes": feed_sources.MAX_INDEX_BYTES}
+    options: dict[str, object] = {"max_bytes": feed_sources.index_bytes(source.get("provider", ""))}
     request_headers = dict(headers or {})
     if source["type"] == "sec":
         if url != finance_sources.submissions_url(source["cik"]):

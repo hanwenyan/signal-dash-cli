@@ -8,6 +8,7 @@
 - **Unread posts expire** 30 days after publication unless `unread_days` says otherwise. Saved posts are never touched.
 - **Failing sources:** the status line names the one that has been silent longest.
 - **Fixed:** seven publishers had redesigned their pages (Cohere, MiniMax, Gemini, Z.ai, OpenAI API, Mistral API and xAI News), and Hacker News stories were stored twice.
+- **Fixed again on December 30:** Codex, Claude (product and API), Cohere, MiniMax models and Alibaba Model Studio. Claude product news now comes from the public changelog, with its feed as a backup.
 - **Safer with bad feeds:** an odd date, a broken link, a huge image size or a server's error text can no longer stop the dashboard. Only web addresses open in the browser, and XML that expands to an enormous size is refused.
 - **Safer marking:** `c` never marks posts you have not been shown without asking. A dashboard opened with other sources no longer discards marks made on the phone.
 - **Reddit** ended its RSS feeds in November, so the shared Reddit source is paused.

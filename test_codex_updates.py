@@ -69,6 +69,22 @@ class CodexProductSourceTests(unittest.TestCase):
                 self.assertFalse(dashboard.item_images(row))
                 self.assertFalse(row.get('video'))
 
+    def test_a_feed_over_two_megabytes_is_read_but_other_indexes_keep_their_limit(self):
+        self.assertEqual(len(parsed(feed(3,body='long line '*100000))),3)
+        self.assertEqual(feed_sources.index_bytes('codex-updates'),8*1024*1024)
+        self.assertEqual(feed_sources.index_bytes('claude-api'),feed_sources.MAX_INDEX_BYTES)
+
+    def test_cli_releases_in_html_become_readable_text(self):
+        body=('<h2>New Features</h2>\n<ul><li>Press <code>a &lt; b</code> (<a data-id="1" href="https://github.com/x">#1</a>)</li></ul>'
+              '<script>RUN_ME</script><img src="https://fixture.invalid/a.png">')
+        row=parsed(feed(1,body=body))[0]
+        self.assertEqual(html.unescape(row['body']),'New Features\nPress a < b (#1)')
+        self.assertFalse(dashboard.item_images(row))
+        moved=parsed(feed(1,body=body.replace('data-id="1"','data-id="2"')))[0]
+        self.assertEqual(moved['_note_digest'],row['_note_digest'])
+        with self.assertRaisesRegex(ValueError,'no readable text'):
+            parsed(feed(1,body='<p><img src="https://fixture.invalid/a.png"></p>'))
+
     def test_product_header_is_not_an_api_or_model_update(self):
         item={'_kind':'release-note','_release_scope':'product'}
         self.assertEqual(dashboard.reader_tabs(item,'post'),'[PRODUCT UPDATE]')
@@ -161,7 +177,7 @@ class CodexProductSourceTests(unittest.TestCase):
         self.assertEqual(fetch.call_count,2)
         for call in fetch.call_args_list:
             self.assertEqual(call.args,(URL,))
-            self.assertEqual(call.kwargs['max_bytes'],feed_sources.MAX_INDEX_BYTES)
+            self.assertEqual(call.kwargs['max_bytes'],8*1024*1024)
         self.assertEqual(len(first.items),3)
         self.assertIsNone(second.items)
         self.assertEqual(first.feed_digest,second.feed_digest)
@@ -205,7 +221,7 @@ class CodexProductSourceTests(unittest.TestCase):
     def test_bounds_and_worker_cancellation_never_certify_a_partial_product_snapshot(self):
         with mock.patch.object(product_sources,'MAX_NOTES',2), self.assertRaisesRegex(ValueError,'complete update collection'):
             parsed(feed(3))
-        with mock.patch.object(product_sources,'MAX_PAGE_BYTES',10), self.assertRaisesRegex(ValueError,'2 MiB'):
+        with mock.patch.object(product_sources,'MAX_PAGE_BYTES',10), self.assertRaisesRegex(ValueError,'8 MiB'):
             parsed(feed())
         with closing(source_transport.SourceTransport()) as owner:
             owner.close()

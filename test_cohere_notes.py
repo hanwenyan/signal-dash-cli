@@ -90,6 +90,17 @@ class CohereNotesTests(unittest.TestCase):
         self.assertEqual(first[0]['published'], '2026-10-14')
         self.assertEqual(first[0]['id'], release_sources.parse_notes('cohere-api', fixture(1))[0]['id'])
 
+    def test_a_guid_may_name_the_page_file_behind_the_link(self):
+        root = ET.fromstring(fixture(1))
+        guid = root.find('channel/item/guid')
+        expected, link = release_sources.parse_notes('cohere-api', ET.tostring(root)), guid.text
+        guid.text = link + '#pages/changelog/2026-10-14-model-0'
+        self.assertEqual(release_sources.parse_notes('cohere-api', ET.tostring(root)), expected)
+        for text in (link + '#pages/other/2026-10-14-model-0', link + '#pages/changelog/../x/y', link + '-other#pages/changelog/x'):
+            guid.text = text
+            with self.subTest(guid=text), self.assertRaisesRegex(ValueError, 'keeping cached content'):
+                release_sources.parse_notes('cohere-api', ET.tostring(root))
+
     def test_conflicting_same_guid_is_not_silently_overwritten(self):
         for field in ('title', CONTENT):
             root = ET.fromstring(fixture(1))

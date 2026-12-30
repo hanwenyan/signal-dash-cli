@@ -238,7 +238,7 @@ def source_health_item(source: dict[str, str], now: float) -> dict[str, str]:
         lines.append("Repository creation is not a release date; API-only models and newly public older repositories can be missed.")
     elif source.get("type") == "index":
         if source.get('provider') == 'claude-product':
-            lines.append('Official Claude product release notes, grouped by publisher day. Covers supplied app and workflow changes, not every API/CLI update or model release. No linked documentation or media is downloaded.')
+            lines.append('Official Claude changelog: the newest posts with their summaries, across the apps, Claude Code and the API. If the page cannot be read, its feed supplies headlines only. No linked pages or media are downloaded.')
         elif source.get('provider') in feed_sources.product_sources.RSS_PROVIDERS:
             lines.append('Official product changelog RSS; includes ChatGPT and Codex announcements, not every CLI build or model release. No linked documentation or media is downloaded.')
         else:

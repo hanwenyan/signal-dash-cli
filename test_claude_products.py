@@ -1,14 +1,16 @@
-"""Dated product notes, complete own text and unchanged persistent item flags."""
+"""Claude changelog posts, their own summaries and unchanged persistent item flags."""
 from contextlib import closing
 import curses
 from datetime import datetime, timedelta, timezone
 import html
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import claude_products
 import dashboard
@@ -29,24 +31,24 @@ def source():
 
 
 def page(count=3, *, body='', edit=False):
-    parts = ['<!doctype html><html><body><nav><h3 id="h_outside">Not a date</h3>OUTSIDE_NAV</nav>',
-             '<div data-hc-section="body"><article>']
-    month = None
+    posts = []
     for number in range(count):
-        date = datetime(2026, 10, 15) - timedelta(days=number)
-        if (date.year,date.month) != month:
-            parts.append(f'<div><h2 id="h_month_{number}">{date:%B %Y}</h2></div>')
-            month = date.year,date.month
-        parts.append(f'<div><h3 id="h_fixture_{number}"><span>{date:%B} {date.day}, {date.year}</span></h3></div>')
-        parts.append(f'<div><p><b>Workflow {number}</b></p></div>')
-        content = body or (f'<p>OWN_{number}_START 中文 λ '+('NEW_REVISION' if edit and number==0 else 'ORIGINAL')+
-            f' OWN_{number}_COMPLETE_END</p><ul><li>Feature {number}a</li><li>Feature {number}b</li></ul>'
-            '<p><a href="/en/articles/fixture">Guide</a></p>'
-            '<pre><code>a &lt; b &amp;&amp; c &gt; d\nLITERAL_SECOND_LINE</code></pre>')
-        parts.append(content)
-    parts.append('</article></div><footer>OUTSIDE_FOOTER</footer>'
-                 '<script>{"fake":"<h3 id=\"h_fake\">January 1, 2099</h3>"}</script></body></html>')
-    return ''.join(parts).encode()
+        day = datetime(2026, 10, 15) - timedelta(days=number)
+        content = body or (f'<p>OWN_{number}_START 中文 λ <a href="/product">Guide</a> '
+                           + ('NEW_REVISION' if edit and number == 0 else 'ORIGINAL') + f' OWN_{number}_COMPLETE_END</p>')
+        posts.append(f'<article class="post" data-post=""><div><span class="date">{day:%b} {day.day}, {day.year}</span>'
+                     f'<h2><a href="/changelog/post-{number}">Workflow {number}</a></h2><div class="summary">{content}</div>'
+                     '<div class="tags"><a href="/changelog?product=claude">TAG_ONLY</a><button>+2</button></div>'
+                     '<div><img src="https://media.invalid/picture.png"></div></div></article>')
+    return ('<!doctype html><html><body><nav><article data-post=""><h2>OUTSIDE_NAV</h2></article></nav>'
+            '<main id="main-content"><h1>Changelog</h1>' + ''.join(posts) + '</main><footer>OUTSIDE_FOOTER</footer>'
+            '<script>{"fake":"<article data-post></article>"}</script></body></html>').encode()
+
+
+def headlines(count=3):
+    items = ''.join(f'<item><title>Workflow {number}</title><link>{URL}/post-{number}</link><guid>{URL}/post-{number}</guid>'
+                    f'<pubDate>{datetime(2026, 10, 15) - timedelta(days=number):%a, %d %b %Y} 17:09:39 GMT</pubDate></item>' for number in range(count))
+    return f'<rss version="2.0"><channel><title>Claude changelog</title>{items}</channel></rss>'.encode()
 
 
 def parsed(payload=None):
@@ -57,52 +59,65 @@ class ClaudeProductParserTests(unittest.TestCase):
     def tearDown(self):
         dashboard.clear_content_caches()
 
-    def test_all_days_keep_their_own_full_text_and_do_not_share_a_story(self):
+    def test_every_post_keeps_its_own_title_link_day_and_summary(self):
         rows = parsed()
-        self.assertEqual(len(rows), 3)
         self.assertEqual(len(dashboard.deduplicate_items(rows)), 3)
-        self.assertEqual(len({dashboard.story_url(row) for row in rows}), 3)
         for number,row in enumerate(rows):
-            day = (datetime(2026,10,15)-timedelta(days=number)).date().isoformat()
-            self.assertEqual(row['id'], 'claude-product:'+day)
+            self.assertEqual(row['id'], f'claude-product:post-{number}')
             self.assertEqual(row['title'], f'Workflow {number}')
-            self.assertEqual(row['published'], day)
-            self.assertEqual(row['url'], URL+f'#h_fixture_{number}')
-            self.assertIn(f'OWN_{number}_COMPLETE_END', dashboard.html_to_text(row['body']))
-            self.assertNotIn(f'OWN_{(number+1)%3}_', row['body'])
-            self.assertEqual(row['_release_scope'], 'product')
-            self.assertEqual(row['_kind'], 'release-note')
-            self.assertEqual(row['_date_basis'], 'publisher calendar day')
+            self.assertEqual(row['published'], (datetime(2026,10,15)-timedelta(days=number)).date().isoformat())
+            self.assertEqual(row['url'], f'{URL}/post-{number}')
+            self.assertEqual(dashboard.html_to_text(row['body']), f'OWN_{number}_START 中文 λ Guide ORIGINAL OWN_{number}_COMPLETE_END')
+            self.assertIn('href="https://claude.com/product"', row['body'])
+            self.assertEqual((row['_kind'],row['_release_scope'],row['_date_basis']), ('release-note','product','publisher calendar day'))
             self.assertRegex(row['_note_digest'], r'^[a-f0-9]{64}$')
 
-    def test_lists_links_unicode_and_literal_examples_survive_without_execution(self):
-        row = parsed()[0]
-        text = dashboard.html_to_text(row['body'])
-        for value in ('中文 λ','Feature 0a','Feature 0b','a < b && c > d','LITERAL_SECOND_LINE'):
-            self.assertIn(value, text)
-        self.assertIn('href="https://support.claude.com/en/articles/fixture"', row['body'])
-        self.assertNotIn('OUTSIDE_', row['body'])
-        self.assertNotIn('2099', row['body'])
+    def test_the_feed_supplies_the_same_posts_as_headlines(self):
+        rows = claude_products.parse_headlines(headlines())
+        for row,full in zip(rows,parsed(),strict=True):
+            for field in ('id','title','url','published','_note_digest'):
+                self.assertEqual(row[field],full[field])
+            self.assertIn('only this headline',row['body'])
+        for payload in (headlines(0), headlines(1).replace(b'post-0</link>',b'../news/x</link>'), headlines(1).replace(b'17:09:39',b'soon'),
+                        headlines(1).replace(b'https://claude.com/changelog/post-0</link>',b'https://claude.com.invalid/changelog/post-0</link>')):
+            with self.subTest(payload=payload[-200:]), self.assertRaisesRegex(ValueError,'keeping cached content'):
+                claude_products.parse_headlines(payload)
 
-    def test_complete_archive_is_not_the_generic_first_hundred_items(self):
+    def test_a_redesigned_or_missing_page_falls_back_to_headlines(self):
+        gone = HTTPError(URL,404,'Not Found',{},io.BytesIO())
+        self.addCleanup(gone.close)
+        for answer in (b'<html><main><p>New design</p></main></html>', b'x'*(feed_sources.MAX_INDEX_BYTES+1), gone):
+            with self.subTest(answer=str(answer)[:40]):
+                fetch = mock.Mock(side_effect=[answer,headlines()])
+                rows = feed_sources.load_index('claude-product',fetch)
+                self.assertEqual([call.args[0] for call in fetch.call_args_list],[URL,claude_products.FEED_URL])
+                self.assertEqual([row['title'] for row in rows],['Workflow 0','Workflow 1','Workflow 2'])
+        with self.assertRaises(ValueError):
+            feed_sources.load_index('claude-product',mock.Mock(return_value=b'<html>Challenge</html>'))
+        fetch = mock.Mock(return_value=b'<html>Challenge</html>')
+        with self.assertRaises(ValueError):
+            feed_sources.load_index('mistral-api',fetch)
+        fetch.assert_called_once()
+
+    def test_a_post_without_a_summary_keeps_its_headline(self):
+        row, = parsed(page(1,body='<div></div>'))
+        self.assertEqual(row['title'],'Workflow 0')
+        self.assertIn('only this headline',row['body'])
+
+    def test_complete_page_is_not_the_generic_first_hundred_items(self):
         with mock.patch.object(feed_sources, 'MAX_INDEX_ITEMS', 1):
             rows = parsed(page(130))
-        self.assertEqual(len(rows), 130)
-        self.assertEqual(len(dashboard.deduplicate_items(rows)), 130)
-        self.assertIn('OWN_129_COMPLETE_END', rows[-1]['body'])
         self.assertEqual(len({row['id'] for row in rows}), 130)
+        self.assertIn('OWN_129_COMPLETE_END', rows[-1]['body'])
 
-    def test_media_scripts_hidden_navigation_and_forms_are_not_content_or_fetches(self):
-        payload = page(body='<p>OWN_TEXT_END</p><script>RUN_ME</script><style>STYLE_ME</style>'
-            '<nav><h3 id="h_nav">Not a date</h3>NAV_ME</nav><p hidden>HIDDEN_ME</p>'
-            '<aside>ASIDE_ME</aside><iframe src="https://media.invalid/video">VIDEO_ME</iframe>'
-            '<form>FORM_ME</form><img src="https://media.invalid/picture.png">')
+    def test_media_scripts_tags_navigation_and_forms_are_not_content_or_fetches(self):
+        payload = page(body='<p>OWN_TEXT_END</p><script>RUN_ME</script><style>STYLE_ME</style><p hidden>HIDDEN_ME</p>'
+            '<aside>ASIDE_ME</aside><p><button>BUTTON_ME</button></p><p><img src="https://media.invalid/other.png"></p>')
         with mock.patch.object(dashboard, 'fetch_url', side_effect=AssertionError('linked fetch')):
             rows = parsed(payload)
         for row in rows:
-            self.assertIn('OWN_TEXT_END', row['body'])
-            for value in ('RUN_ME','STYLE_ME','NAV_ME','HIDDEN_ME','ASIDE_ME','VIDEO_ME','FORM_ME','media.invalid'):
-                self.assertNotIn(value, row['body'])
+            self.assertEqual(dashboard.html_to_text(row['body']),'OWN_TEXT_END')
+            self.assertNotIn('media.invalid',row['body'])
             self.assertFalse(dashboard.item_images(row))
             self.assertFalse(row.get('video'))
 
@@ -115,61 +130,32 @@ class ClaudeProductParserTests(unittest.TestCase):
                 self.assertNotIn('href=', row['body'])
                 self.assertNotIn('onclick', row['body'])
 
-    def test_day_identity_survives_publisher_anchor_rotation_and_full_tail_edits_change_review_digest(self):
-        original = page(1,body='<p>FULL_START '+('paragraph '*9000)+' ORIGINAL_TAIL</p>')
-        before = parsed(original)[0]
-        moved = parsed(original.replace(b'h_fixture_0', b'h_new_anchor'))[0]
-        after = parsed(original.replace(b'ORIGINAL_TAIL', b'REVISION_TAIL'))[0]
-        self.assertEqual(before['id'], moved['id'])
-        self.assertNotEqual(before['url'], moved['url'])
-        self.assertEqual(before['_note_digest'], moved['_note_digest'])
-        self.assertEqual(before['id'], after['id'])
-        self.assertNotEqual(before['_note_digest'], after['_note_digest'])
-        self.assertIn('ORIGINAL_TAIL', before['body'])
-        self.assertIn('REVISION_TAIL', after['body'])
+    def test_a_new_headline_reopens_a_post_but_a_new_summary_does_not(self):
+        before = parsed()[0]
+        self.assertEqual(parsed(page(edit=True))[0]['_note_digest'], before['_note_digest'])
+        self.assertIn('NEW_REVISION', parsed(page(edit=True))[0]['body'])
+        renamed = parsed(page().replace(b'Workflow 0',b'Workflow zero'))[0]
+        self.assertEqual(renamed['id'], before['id'])
+        self.assertNotEqual(renamed['_note_digest'], before['_note_digest'])
 
-    def test_missing_day_anchor_bad_date_wrong_month_or_duplicate_day_reject_whole_snapshot(self):
+    def test_one_unreadable_post_rejects_the_whole_page(self):
         raw = page()
-        changes = (raw.replace(b'id="h_fixture_1"', b''),
-                   raw.replace(b'h_fixture_1', b'h_fixture_0'),
-                   raw.replace(b'October 14, 2026', b'October 15, 2026'),
-                   raw.replace(b'October 14, 2026', b'February 30, 2026'),
-                   raw.replace(b'October 14, 2026', b'September 14, 2026'),
-                   raw.replace(b'October 14, 2026', b'October 14'),
-                   raw.replace(b'October 2026', b'October'),
-                   raw.replace(b'October 2026', b'Unrecognized 2026'))
-        for payload in changes:
-            with self.subTest(payload=payload[:100]), self.assertRaisesRegex(ValueError, 'keeping cached content'):
+        for payload in (raw.replace(b'/changelog/post-1',b'/news/post-1'), raw.replace(b'/changelog/post-1',b'https://evil.invalid/changelog/post-1'),
+                        raw.replace(b'post-1',b'post-0'), raw.replace(b'Workflow 1',b' '), raw.replace(b'Oct 14, 2026',b'Yesterday'),
+                        raw.replace(b'Oct 14, 2026',b'Feb 30, 2026'), raw.replace(b'Oct 14, 2026',b'Foo 14, 2026'),
+                        raw.replace(b'Oct 14, 2026</span>',b'Oct 14, 2026</span><span>Oct 13, 2026</span>'),
+                        raw.replace(b'<h2><a',b'<h2>Extra</h2><h2><a',1), page(0), b'<html>No body</html>', raw+raw,
+                        raw[:raw.index(b'</main>')], raw.replace(b'</p>',b'',1), raw+b'\xff'):
+            with self.subTest(payload=payload[200:420]), self.assertRaisesRegex(ValueError,'keeping cached content'):
                 parsed(payload)
 
-    def test_missing_ambiguous_truncated_or_unbalanced_article_is_not_certified(self):
-        raw = page()
-        for payload in (b'<html>No body</html>', raw.replace(b'data-hc-section="body"',b'data-other="body"'),
-                        raw+raw, raw[:raw.index(b'</article>')], raw.replace(b'</article>',b''),
-                        raw.replace(b'</p>', b'', 1), raw.replace(b'<article>', b'<article><article>',1)):
-            with self.subTest(payload=payload[:80]), self.assertRaisesRegex(ValueError, 'keeping cached content'):
-                parsed(payload)
-
-    def test_empty_date_and_unrecognized_or_nested_headings_keep_the_previous_snapshot(self):
-        raw = page(1)
-        for payload in (page(0), raw.replace(b'<h2 id="h_month_0">',b'<h4 id="h_month_0">').replace(b'</h2>',b'</h4>'),
-                        raw.replace(b'</article>',b'<h3 id="h_other">Unknown update</h3></article>'),
-                        raw.replace(b'</article>',b'<blockquote><h3 id="h_nested">October 12, 2026</h3></blockquote></article>'),
-                        raw[:raw.index(b'<div><p>')]+b'</article></div></body></html>',
-                        raw.replace(b'<article>',b'<article><p>UNDATED_TEXT</p>')):
-            with self.subTest(payload=payload[:80]), self.assertRaisesRegex(ValueError, 'keeping cached content'):
-                parsed(payload)
-
-    def test_size_note_and_html_depth_limits_fail_closed_without_slicing(self):
+    def test_size_post_and_html_depth_limits_fail_closed_without_slicing(self):
         with mock.patch.object(claude_products, 'MAX_NOTES', 2), self.assertRaisesRegex(ValueError, 'keeping cached content'):
             parsed(page(3))
         with mock.patch.object(claude_products, 'MAX_PAGE_BYTES', 10), self.assertRaisesRegex(ValueError, '2 MiB'):
             parsed(page())
-        payload = page(1).replace(b'<article>', b'<article>'+b'<div>'*130).replace(b'</article>',b'</div>'*130+b'</article>')
         with self.assertRaisesRegex(ValueError, 'format limits'):
-            parsed(payload)
-        with self.assertRaisesRegex(ValueError, 'keeping cached content'):
-            parsed(page()+b'\xff')
+            parsed(page(1,body='<div>'*130+'</div>'*130))
 
     def test_cancellation_is_observed_without_turning_it_into_a_feed_failure(self):
         checks = []
@@ -185,7 +171,7 @@ class ClaudeProductParserTests(unittest.TestCase):
             with owner.activate(), self.assertRaises(SourceCancelled):
                 dashboard.source_items(source(), lambda url: self.fail('closed owner fetched'))
 
-    def test_shared_optional_source_has_its_own_version_not_a_dependency_on_rss_parsing(self):
+    def test_shared_source_has_its_own_version(self):
         catalog = dashboard.load_sources(Path(dashboard.__file__).with_name('dashboard.toml'))
         configured = next(row for row in catalog if row['id']=='claude-product')
         for name,value in source().items():
@@ -196,8 +182,6 @@ class ClaudeProductParserTests(unittest.TestCase):
         with mock.patch.dict(feed_sources.INDEX_ARCHIVE_VERSIONS, {'claude-product':'future'}):
             for row in catalog:
                 self.assertEqual(dashboard.source_request_key(row)!=before[row['id']],row['id']=='claude-product')
-        with mock.patch.object(dashboard.rss_sources,'PARSER_VERSION','future'):
-            self.assertEqual(dashboard.source_request_key(configured), before[configured['id']])
 
     def test_single_changelog_request_and_identical_content_skip_item_import(self):
         with mock.patch.object(dashboard, 'fetch_url', return_value=page()) as fetch:
@@ -214,49 +198,34 @@ class ClaudeProductPersistenceTests(unittest.TestCase):
     def tearDown(self):
         dashboard.clear_content_caches()
 
-    def test_cache_round_trip_and_revision_reopen_keep_save_hide_and_other_original_text(self):
+    def test_cache_round_trip_keeps_flags_when_the_page_and_feed_alternate(self):
         with closing(dashboard.open_cache(':memory:')) as connection, mock.patch.object(dashboard.time,'time',lambda:NOW):
-            before = parsed()
-            dashboard.cache_items(connection,'claude-product',before,30)
+            dashboard.cache_items(connection,'claude-product',parsed(),30)
             old = dashboard.cached_items(connection,'claude-product')
             for row in old:
                 dashboard.set_item_flag(connection,'claude-product',row,'read',True)
             dashboard.set_item_flag(connection,'claude-product',old[0],'saved',True)
             dashboard.set_item_flag(connection,'claude-product',old[1],'hidden',True)
-            dashboard.cache_items(connection,'claude-product',parsed(page(edit=True)),30)
-            rows = connection.execute('SELECT item_id,data,read,saved,hidden FROM items ORDER BY position').fetchall()
-            self.assertEqual([row[0] for row in rows],[row['_item_id'] for row in old])
-            self.assertEqual([row[2:] for row in rows],[(0,1,0),(1,0,1),(1,0,0)])
+            for items in (claude_products.parse_headlines(headlines()),parsed(page(edit=True))):
+                dashboard.cache_items(connection,'claude-product',items,30)
+                rows = connection.execute('SELECT item_id,data,read,saved,hidden FROM items ORDER BY position').fetchall()
+                self.assertEqual([row[0] for row in rows],[row['_item_id'] for row in old])
+                self.assertEqual([row[2:] for row in rows],[(1,1,0),(1,0,1),(1,0,0)])
             self.assertIn('NEW_REVISION',json.loads(rows[0][1])['body'])
-            self.assertEqual(json.loads(rows[1][1]),before[1])
-            self.assertFalse(dashboard.set_item_flag(connection,'claude-product',old[0],'read',True))
-            self.assertEqual(connection.execute('SELECT read FROM items WHERE item_id=?',(old[0]['_item_id'],)).fetchone(),(0,))
-
-    def test_anchor_rotation_keeps_confirmed_flags_and_updates_original_link(self):
-        with closing(dashboard.open_cache(':memory:')) as connection:
-            dashboard.cache_items(connection,'claude-product',parsed(),30)
-            original = dashboard.cached_items(connection,'claude-product')[0]
-            for flag in ('read','saved','hidden'):
-                dashboard.set_item_flag(connection,'claude-product',original,flag,True)
-            dashboard.cache_items(connection,'claude-product',parsed(page().replace(b'h_fixture_0',b'h_new')),30)
-            row = connection.execute('SELECT data,read,saved,hidden FROM items WHERE item_id=?',(original['_item_id'],)).fetchone()
-            self.assertEqual(row[1:],(1,1,1))
-            self.assertEqual(json.loads(row[0])['url'],URL+'#h_new')
 
     def test_failed_refresh_preserves_exact_cached_content_flags_and_last_good_window(self):
         with closing(dashboard.open_cache(':memory:')) as connection:
             dashboard.cache_items(connection,'claude-product',parsed(),30)
             before = connection.execute('SELECT * FROM items ORDER BY item_id').fetchall()
-            with mock.patch.object(dashboard,'fetch_url',return_value=page().split(b'</article>')[0]), self.assertRaises(ValueError):
+            with mock.patch.object(dashboard,'fetch_url',return_value=b'<html>Challenge</html>'), self.assertRaises(ValueError):
                 dashboard.refresh_source(source())
             self.assertEqual(connection.execute('SELECT * FROM items ORDER BY item_id').fetchall(),before)
 
     def test_health_and_narrow_reader_use_product_labels_and_retained_controls(self):
         text = dashboard.html_to_text(dashboard.source_health_item({**source(),'_items':[]},NOW)['body'])
-        self.assertIn('Official Claude product release notes',text)
-        self.assertIn('publisher day',text)
+        self.assertIn('Official Claude changelog',text)
+        self.assertIn('headlines only',text)
         self.assertNotIn('ChatGPT',text)
-        self.assertNotIn('RSS',text)
         for width in (96,180):
             window = GridWindow(width,32)
             with mock.patch.multiple(curses,ACS_HLINE=0,ACS_VLINE=0,create=True):
@@ -264,7 +233,7 @@ class ClaudeProductPersistenceTests(unittest.TestCase):
             self.assertIn('[PRODUCT UPDATE]',window.line(0))
             self.assertIn('q Quit',window.line(31))
 
-    def test_owned_keyboard_navigation_saves_two_days_without_mixing_their_contents(self):
+    def test_owned_keyboard_navigation_saves_two_posts_without_mixing_their_contents(self):
         # Physical-source navigation must not depend on whether these fixed
         # publisher days still fall within the startup Today window.
         for days in (0, 2):
@@ -301,13 +270,13 @@ class ClaudeProductDiagnosticTests(unittest.TestCase):
     def tearDown(self):
         dashboard.clear_content_caches()
 
-    def test_independent_day_anchor_and_text_inventory_catches_partial_or_mixed_notes(self):
+    def test_independent_inventory_catches_partial_or_mixed_posts(self):
         payload = page(130)
         rows = parsed(payload)
         self.assertEqual(claude_product_notes.inventory(payload,rows),130)
         for changed in (rows[:-1], [rows[1],rows[0],*rows[2:]],
                         [{**rows[0],'body':rows[1]['body']},*rows[1:]],
-                        [{**rows[0],'url':URL+'#different'},*rows[1:]]):
+                        [{**rows[0],'url':URL+'/different'},*rows[1:]]):
             with self.subTest(count=len(changed)), self.assertRaises(AssertionError):
                 claude_product_notes.inventory(payload,changed)
 
@@ -317,7 +286,6 @@ class ClaudeProductDiagnosticTests(unittest.TestCase):
             report = claude_product_notes.probe(revalidate=True)
         self.assertEqual(report['status'],'ok',report)
         self.assertEqual(report['updates'],3)
-        self.assertEqual(report['publisher_days'],3)
         self.assertEqual(report['unchanged_item_writes'],0)
         self.assertEqual(report['full_readable_text_inventory'],'passed')
         self.assertEqual(fetch.call_count,2)

@@ -2,7 +2,7 @@
 """Opt-in official product-note check: one GET, or two with --revalidate.
 
 No private configuration/cache, accounts, linked documentation, scripts or media.
-Independent publisher-day and readable-text inventories are compared with the
+An independent inventory of links, days and text is compared with the
 adapter, then a disposable cache round trip and unchanged-write check are run.
 """
 import argparse
@@ -28,48 +28,42 @@ _HIDDEN = {'script','style','noscript','template','nav','aside','footer','button
 
 
 class Inventory(HTMLParser):
-    """Read date headings/data directly; no production tree or section walker."""
+    """Read each post's link, day and text directly; no production tree or block walker."""
     def __init__(self):
         super().__init__()
         self.stack, self.rows = [], []
-        self.scope, self.heading, self.current = None, None, None
         self.roots = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         hidden = bool(self.stack and self.stack[-1][1]) or tag in _HIDDEN or 'hidden' in attrs or attrs.get('aria-hidden') == 'true'
-        if not hidden and tag == 'div' and attrs.get('data-hc-section') == 'body':
-            assert self.scope is None
-            self.scope = len(self.stack)
+        if not hidden and tag == 'main':
             self.roots += 1
-        if self.scope is not None and not hidden and tag in {'h2','h3'}:
-            self.current = None
-            self.heading = [tag, attrs.get('id',''), []]
+        if not hidden and tag == 'article' and 'data-post' in attrs:
+            self.rows.append({'url':'','day':'','title':[],'parts':[]})
+        if not hidden and tag == 'a' and self.inside('h2'):
+            self.rows[-1]['url'] = 'https://claude.com' + attrs['href']
         if tag not in _VOID:
             self.stack.append((tag, hidden))
 
+    def inside(self, *tags):
+        open_tags = [tag for tag, _ in self.stack]
+        return 'article' in open_tags and any(tag in open_tags for tag in tags)
+
     def handle_endtag(self, tag):
-        if self.heading is not None and tag == self.heading[0]:
-            kind,anchor,parts = self.heading
-            if kind == 'h3':
-                label = ' '.join(''.join(parts).split())
-                day = datetime.strptime(label,'%B %d, %Y').date().isoformat()
-                self.current = {'day':day,'anchor':anchor,'parts':[]}
-                self.rows.append(self.current)
-            self.heading = None
         index = next((index for index in range(len(self.stack)-1,-1,-1) if self.stack[index][0] == tag),None)
         if index is not None:
-            if index == self.scope:
-                self.scope = self.current = None
             del self.stack[index:]
 
     def handle_data(self, data):
-        if self.scope is None or not self.stack or self.stack[-1][1]:
+        if not self.rows or not self.stack or self.stack[-1][1]:
             return
-        if self.heading is not None:
-            self.heading[2].append(data)
-        elif self.current is not None:
-            self.current['parts'].append(data)
+        if self.inside('h2'):
+            self.rows[-1]['title'].append(data)
+        elif self.inside('p','li','pre'):
+            self.rows[-1]['parts'].append(data)
+        elif self.inside('span') and not self.rows[-1]['day']:
+            self.rows[-1]['day'] = datetime.strptime(data.strip(),'%b %d, %Y').date().isoformat()
 
 
 class Text(HTMLParser):
@@ -84,17 +78,18 @@ def inventory(payload, items):
     parser=Inventory()
     parser.feed(payload.decode('utf-8'))
     parser.close()
-    assert parser.roots == 1 and parser.scope is None
+    assert parser.roots == 1
     assert len(parser.rows) == len(items)
-    assert [(row['day'],row['anchor']) for row in parser.rows] == [
-        (row['published'],row['url'].rsplit('#',1)[-1]) for row in items]
-    # Ignore whitespace inserted between HTML blocks; literal example/newline
-    # fidelity is covered by unit tests. All visible characters/order remain.
+    assert [(row['day'],row['url'],''.join(row['title'])) for row in parser.rows] == [
+        (row['published'],row['url'],row['title']) for row in items]
+    # Ignore whitespace inserted between HTML blocks. All visible characters
+    # and their order remain, except in a post that has no summary.
     for original,item in zip(parser.rows,items):
         text=Text()
         text.feed(item['body'])
         text.close()
-        assert ''.join(''.join(original['parts']).split()) == ''.join(''.join(text.parts).split()), 'publisher text lost or mixed'
+        supplied = ''.join(''.join(original['parts']).split())
+        assert not supplied or supplied == ''.join(''.join(text.parts).split()), 'publisher text lost or mixed'
     return len(parser.rows)
 
 
@@ -124,7 +119,7 @@ def probe(revalidate=False):
             first=dashboard.refresh_source(source)
             assert first.items is not None
             rows=list(first.items)
-            days=inventory(payloads[0],rows)
+            inventory(payloads[0],rows)
             assert all(not dashboard.item_images(row) and not row.get('video') for row in rows)
             assert len({row['id'] for row in rows}) == len(rows)
             dashboard.commit_source_refresh(connection,source,first)
@@ -147,7 +142,7 @@ def probe(revalidate=False):
                 item_writes=sum(bool(re.match(r'\s*(?:INSERT INTO|UPDATE|DELETE FROM) items\b',sql,re.I)) for sql in statements)
                 assert item_writes == 0
                 validation='HTTP 304' if requests[-1]['not_modified'] else 'identical validated content'
-            return {'status':'ok','updates':len(rows),'publisher_days':days,
+            return {'status':'ok','updates':len(rows),
                     'full_readable_text_inventory':'passed','cache_round_trip':'passed',
                     'newest_day':max(row['published'] for row in rows),
                     'oldest_day':min(row['published'] for row in rows),

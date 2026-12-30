@@ -14,6 +14,7 @@ import html
 from html.parser import HTMLParser
 import json
 import re
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import release_sources
@@ -38,9 +39,11 @@ INDEX_URLS = {
 }
 MAX_INDEX_ITEMS = 100
 MAX_INDEX_BYTES = 2 * 1024 * 1024
+# Codex publishes its whole changelog in one feed, 4.6 MB in December 2026.
+INDEX_BYTES = {'codex-updates': product_sources.MAX_PAGE_BYTES}
 COHERE_PRODUCTS_URL = "https://cohere.com/blog/tag/product-launch"
 CLAUDE_UPDATES_URL = 'https://claude.com/resources/product-updates'
-COMPOSITE_INDEX_PROVIDERS = frozenset({'anthropic-news', 'cohere-blog'})
+COMPOSITE_INDEX_PROVIDERS = frozenset({'anthropic-news', 'cohere-blog', 'claude-product'})
 COMPLETE_INDEX_PROVIDERS = (release_sources.COMPLETE_PROVIDERS | frozenset(modelstudio_sources.URLS)
                             | frozenset(product_sources.URLS) | frozenset(company_sources.URLS))
 INDEX_ARCHIVE_VERSIONS = {**release_sources.ARCHIVE_VERSIONS,
@@ -347,11 +350,15 @@ def _flight_objects(scripts: list[str]) -> Iterator[dict[str, object]]:
                     pass
 
 
+def index_bytes(provider: str) -> int:
+    return INDEX_BYTES.get(provider, MAX_INDEX_BYTES)
+
+
 def parse_index(provider: str, payload: bytes, *, check=None) -> list[dict[str, str]]:
     if provider in financial_reports.RESULT_URLS:
         return financial_reports.parse_results(provider, payload)
     index_url(provider)
-    if len(payload) > MAX_INDEX_BYTES:
+    if provider not in INDEX_BYTES and len(payload) > MAX_INDEX_BYTES:  # The others check their own limit.
         raise ValueError("publication index exceeds 2 MiB limit; keeping cached content")
     if provider in company_sources.URLS:
         return company_sources.parse_news(provider,payload,check=check)
@@ -421,7 +428,13 @@ def _index_items(parser, *, dated=False):
 
 
 def load_index(provider: str, fetch: Callable[[str], bytes], *, check=None) -> list[dict[str, str]]:
-    primary = parse_index(provider, fetch(index_url(provider)),check=check)
+    try:
+        primary = parse_index(provider, fetch(index_url(provider)),check=check)
+    except (ValueError, HTTPError):
+        if provider != 'claude-product':
+            raise
+        # The page has summaries but no stable contract. Its feed has headlines only.
+        return product_sources.claude_products.parse_headlines(fetch(product_sources.claude_products.FEED_URL), check=check)
     if provider == 'anthropic-news':
         payload = fetch(CLAUDE_UPDATES_URL)
         if len(payload) > MAX_INDEX_BYTES:

@@ -10,6 +10,7 @@ import re
 from urllib.parse import urlsplit
 
 import date_rules
+from item_content import html_to_text
 import rss_sources
 import claude_products
 
@@ -18,9 +19,10 @@ URLS={'codex-updates':'https://learn.chatgpt.com/codex/changelog/rss.xml',
       'claude-product':claude_products.URL}
 RSS_PROVIDERS=frozenset({'codex-updates'})
 PARSER_VERSION='1'
-MAX_PAGE_BYTES=2*1024*1024
+MAX_PAGE_BYTES=8*1024*1024
 MAX_NOTES=500
 _ANCHOR=re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}')
+_MARKUP=re.compile(r'\s*<(?:h[1-6]|p|ul|ol|div|pre|table|blockquote)[\s>]')
 _CONTROLS=re.compile(r'[\x00-\x20\x7f-\x9f]')
 
 
@@ -43,7 +45,7 @@ def parse_updates(provider, payload, *, check=None):
     if provider == 'claude-product':
         return claude_products.parse_updates(payload, check=check)
     if len(payload)>MAX_PAGE_BYTES:
-        raise ValueError('Product changelog exceeds the 2 MiB limit; keeping cached content')
+        raise ValueError('Product changelog exceeds the 8 MiB limit; keeping cached content')
     records=rss_sources.parse_feed(payload,check=check)
     if not records or len(records)>MAX_NOTES:
         raise ValueError('Product changelog lacks a supported complete update collection; keeping cached content')
@@ -59,8 +61,13 @@ def parse_updates(provider, payload, *, check=None):
         if anchor in seen:
             raise ValueError('Product changelog has duplicate section identities; keeping cached content')
         seen.add(anchor)
-        # The advertised feed supplies Markdown, not executable HTML. Escape
-        # the complete original text once so literal examples survive reading.
+        # The feed supplies Markdown, except for CLI releases, which are GitHub's
+        # HTML at several times the size of their text. Keep text in both cases,
+        # escaped once so literal examples survive reading.
+        if _MARKUP.match(body):
+            body=html_to_text(body)
+            if not body.strip():
+                raise ValueError('Product update has no readable text; keeping cached content')
         digest=hashlib.sha256(json.dumps([title,body],ensure_ascii=False).encode()).hexdigest()
         result.append({'id':provider+':'+anchor,'title':title,'url':record['url'],
                        'published':published,'body':html.escape(body),'_kind':'release-note',

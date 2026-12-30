@@ -614,23 +614,24 @@ would group them together. The provider preserves independent section IDs,
 complete supplied note text and dates, and uses `[PRODUCT UPDATE]` in the reader.
 An edited note becomes unread again; saved/hidden state and unchanged notes
 stay intact. Markdown examples remain plain text rather than executing markup.
+CLI releases arrive as HTML and are kept as their readable text.
 Malformed, headline-only, unsafe-link or over-limit snapshots retain the last
-good cache. Limits are 2 MiB and 500 supplied notes, not a silent first-100 slice.
+good cache. Limits are 8 MiB and 500 supplied notes, not a silent first-100 slice.
 
-The October 16 snapshot had 140 updates in 163,737 decoded bytes. At an unchanged
-size, 24 hourly responses would total about 3.9 MB decoded per open day; actual
-compressed network traffic can differ. That response supplied no reusable HTTP
-validator, so unchanged-content detection avoids item rewrites, not transfer.
+On December 30, 2026 the feed had 211 updates in 4.6 MB (390 KB compressed),
+nearly all of it CLI releases since September, growing by about 1 MB a month. At
+that rate it reaches the 8 MiB limit, which is also the limit for any response,
+in three to four months. Unchanged-content detection avoids item rewrites, not transfer.
 Private sources are not activated or rewritten automatically; `--check-sources`
 lists this as an optional missing default when applicable.
 
 The optional **Claude · Product Updates** source reads the
-[official Claude product release notes](https://support.claude.com/en/articles/12138966-release-notes),
-separately from Claude's API and Code feeds. It includes supplied app, Cowork,
-plugin and workflow changes. One entry holds all readable text for a publisher
-day; day-only dates stay day-only. The reader uses `[PRODUCT UPDATE]`, and an
-edited day becomes unread again without changing saved/hidden state. Publisher
-anchor changes alone do not reset an already reviewed day.
+[public Claude changelog](https://claude.com/changelog), which replaced the help
+article with product release notes in December 2026. It covers the apps, Claude
+Code and the API, so a change can also appear in the platform release notes.
+Each post is one entry with its title, day and summary. The reader uses
+`[PRODUCT UPDATE]`. A post becomes unread again when its headline changes, not
+when only its summary does; saved/hidden state is never changed.
 
 ```toml
 [[sources]]
@@ -643,16 +644,20 @@ refresh_minutes = 60
 ```
 
 It makes one changelog request hourly while open, not a browser session or a
-request for each note. No account or paid API is needed; linked documentation,
-images and video are not downloaded. Script markup in the HTML is never executed,
-and linked script/style resources are not requested. It is a help article, not a stable feed
-contract: missing/changed date sections or section links, and incomplete articles
-keep the last good cache. Text links are retained only for HTTP(S) URLs; unsafe
-targets are displayed as text. Limits are 2 MiB and 500 dated entries, not a
-silent first-100 slice. A first sync can include historical updates. Private
-configs are not automatically changed or activated; add the block and restart
-to opt in. These notes do not replace model/API announcement sources or
-guarantee complete product coverage.
+request for each post. The page shows the 20 newest posts, a few days' worth, so
+posts can be missed if nothing collects feeds for longer than that.
+
+The page has no stable contract. If it is missing or its posts cannot all be
+read, one more request reads the
+[official feed](https://claude.com/changelog/rss.xml), which lists about 50 posts
+without summaries. Headlines then keep arriving until the page can be read again.
+If both fail, the last good cache stays.
+
+No account or paid API is needed; linked pages, images and video are not
+downloaded, and script markup is never executed. Text links are retained only for
+HTTP(S) URLs; unsafe targets are displayed as text. Limits are 2 MiB and 500
+posts. Private configs are not automatically changed or activated; add the block
+and restart to opt in.
 
 Run an optional bounded public check, without personal feeds or cache:
 
@@ -660,9 +665,9 @@ Run an optional bounded public check, without personal feeds or cache:
 python3 benchmarks/claude_product_notes.py --live --revalidate
 ```
 
-This compares the supplied day/section inventory and all readable characters
-with the parsed notes, checks a disposable cache round trip, and verifies that
-an unchanged response writes no item rows. `--revalidate` permits a second
+This compares the links, days and readable characters of every post with the
+parsed entries, checks a disposable cache round trip, and verifies that an
+unchanged response writes no item rows. `--revalidate` permits a second
 request; it does not prove continued upstream availability or native performance.
 
 ### Free expert X feeds
@@ -1342,9 +1347,9 @@ for official announcements.
 ### Model Studio availability updates
 
 `modelstudio-models` reads Alibaba's official
-[model lifecycle and updates table](https://www.alibabacloud.com/help/en/model-studio/newly-released-models).
+[model releases and updates page](https://www.alibabacloud.com/help/en/model-studio/newly-released-models).
 This complements Qwen repository metadata with API-only and regional availability
-updates. The tables also include partner models; this is not a Qwen-only feed or
+updates. The page also includes partner models; this is not a Qwen-only feed or
 a guarantee of every worldwide launch. Qwen's
 [legacy advertised RSS](https://qwenlm.github.io/blog/index.xml) currently stops
 in September 2025, so it is not used as a current announcement feed.
@@ -1359,30 +1364,29 @@ provider = "modelstudio-models"
 refresh_minutes = 15
 ```
 
-The adapter reads the supplied public HTML tables without running scripts,
+The adapter reads the supplied public HTML entries without running scripts,
 opening linked articles/media, signing in or making inference/model API calls.
-It groups regional rows into one update per supplied availability day, preserving
+It groups regional entries into one update per supplied availability day, preserving
 their model IDs/aliases, regions and explicit service scopes. A missing scope is
 labeled as missing, never inferred. These dates are **regional availability**, not
 necessarily the model's first worldwide release; no publication time is invented.
-Open original leads to the shared publisher table, not a fabricated per-day URL.
+Open original leads to the shared publisher page, not a fabricated per-day URL.
 Independent days remain separate in combined feeds despite sharing that URL.
 
 The initial sync includes the supplied historical days. Unread-history protection
 and read/save/hide behavior are unchanged. Previews longer than 8,000 characters
 are explicitly shortened; the complete normalized day's metadata is fingerprinted
 before shortening so a later edit can reopen its read state. Identical duplicate
-rows coalesce; conflicts, malformed/partial tables and supported-size violations
-fail visibly and retain the good cache. Bounds are 1 MiB of HTML, 2,000 rows and
+entries coalesce; malformed/partial pages and supported-size violations
+fail visibly and retain the good cache. Bounds are 2 MiB of HTML, 2,000 entries and
 500 supplied days; this is not an archive crawler or a complete upstream guarantee.
 
 Shared defaults do not merge into your existing private config. Copy this block
-there if desired and restart; no background service is installed. An October 15,
-2026 UTC live check matched all 762 supplied rows to 208 daily entries and their
-cache round trips. It received about 422 KiB decoded per fetch and no HTTP 304;
-an identical response caused zero item writes. At that payload size, 15-minute
-polling while open for 24 hours is about 40 MiB of decoded responses, excluding
-startup/manual refreshes. This is not a measured wire-transfer count.
+there if desired and restart; no background service is installed. A December 30,
+2026 live check matched all 543 supplied entries to 229 daily updates and their
+cache round trips. It received about 651 KiB decoded per fetch. At that size,
+15-minute polling while open for 24 hours is about 61 MiB of decoded responses,
+excluding startup/manual refreshes. This is not a measured wire-transfer count.
 
 ```sh
 python3 -W error::ResourceWarning -m unittest -q test_modelstudio_sources

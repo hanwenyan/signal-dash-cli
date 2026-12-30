@@ -21,32 +21,21 @@ from source_transport import SourceTransport
 
 
 class Inventory(HTMLParser):
-    """Independent count of publisher table-row days, not adapter metadata."""
+    """Independent count of publisher entries per day, not adapter metadata."""
     def __init__(self):
         super().__init__()
-        self.active,self.root_count,self.row,self.cell = False,0,None,None
+        self.active,self.root_count,self.day = False,0,False
         self.days = Counter()
     def handle_starttag(self,tag,attrs):
-        attrs = dict(attrs)
-        if tag=='article' and 'markdown-body' in attrs.get('class','').split():
+        if tag=='article' and 'markdown-body' in (dict(attrs).get('class') or '').split():
             self.active = True
             self.root_count += 1
-        if self.active and tag=='tr':
-            self.row = []
-        if self.row is not None and tag=='td':
-            self.cell = []
+        self.day = self.active and tag=='h3'
     def handle_data(self,value):
-        if self.cell is not None:
-            self.cell.append(value)
+        if self.day:
+            self.days[value.strip()] += 1
+            self.day = False
     def handle_endtag(self,tag):
-        if tag=='td' and self.cell is not None:
-            self.row.append(''.join(self.cell).strip())
-            self.cell = None
-        if tag=='tr' and self.row is not None:
-            if self.row:
-                assert len(self.row) in {4,5}
-                self.days[self.row[1]] += 1
-            self.row = None
         if tag=='article':
             self.active = False
 
@@ -129,7 +118,7 @@ def main():
               'revalidation':revalidation,'unchanged_item_writes':item_writes,
               'parse_median_ms':round(statistics.median(samples),3),'parse_peak_python_bytes':peak,
               'seconds':round(time.monotonic()-started,3),
-              'scope':'Finite official public availability-table metadata, parsing and disposable in-memory cache checks. '
+              'scope':'Finite official public availability metadata, parsing and disposable in-memory cache checks. '
                       'No private config/cache, account, model API, linked pages or media. Dates are regional availability, '
                       'not worldwide first release. Not continued availability, full upstream coverage, native latency or leak proof.'}
     rendered = json.dumps(report,indent=2)+'\n'

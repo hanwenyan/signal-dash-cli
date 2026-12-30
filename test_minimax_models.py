@@ -59,6 +59,26 @@ class MiniMaxModelParserTests(unittest.TestCase):
             self.assertFalse(dashboard.item_images(row))
             self.assertNotIn('video', row)
 
+    def test_cards_written_as_markdown_quotes_match_the_tagged_form(self):
+        def quoted(day, title, body, href='https://platform.minimax.io/docs/guides/fixture-model.md'):
+            return f'#### {day}\n\n> [card] [{title}]({href})\n>\n' + ''.join(f'> {line}\n' for line in body.split('\n'))
+        rows = self.parse(page(quoted('Jul. 31, 2026', 'FIRST_MODEL', 'FIRST_OWN_BODY_END'),
+                               quoted('Apr. 2026', 'MONTH_MODEL', 'MONTH_OWN_BODY_END'),
+                               quoted('Oct. 29, 2025', 'OLDER_MODEL', 'OLDER_OWN_BODY_END')))
+        self.assertEqual(rows, self.parse(fixture()))
+        row, = self.parse(page(quoted('Jul. 31, 2026', 'A &amp; B\\_C', '**Bold** claim.\\\n\\\n&#x20;Next < line')))
+        self.assertEqual(row['title'], 'A & B_C')
+        self.assertIn('Bold claim.\n\nNext < line', html.unescape(row['body']))
+        # Two cards under one day, without a blank line between them.
+        both = self.parse(page(quoted('Jul. 31, 2026', 'ONE', 'FIRST') + quoted('X', 'TWO', 'SECOND').split('\n\n', 1)[1]))
+        self.assertEqual([(row['title'], row['published']) for row in both], [('ONE', '2026-07-31'), ('TWO', '2026-07-31')])
+        self.assertNotIn('SECOND', both[0]['body'])
+        good = quoted('Jul. 31, 2026', 'ONE', 'FIRST')
+        for broken in (good.replace('> FIRST\n', ''), good.replace('platform.minimax.io', 'evil.invalid'),
+                       good.split('\n\n', 1)[1], good + '#### Aug. 2026\n', good + '> UNOWNED\n\n## Unknown\n'):
+            with self.subTest(broken=broken[-60:]), self.assertRaisesRegex(ValueError, 'keeping cached content'):
+                self.parse(page(broken))
+
     def test_month_only_dates_remain_undated_not_the_first_day_or_fetch_time(self):
         with mock.patch.object(dashboard.time, 'time', return_value=1792000000):
             row = self.parse(page(card('Apr. 2026')))[0]

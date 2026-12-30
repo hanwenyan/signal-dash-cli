@@ -33,6 +33,11 @@ class ClaudePermalinkTests(unittest.TestCase):
         self.assertIn('MODEL_0 OWN_0_END', row['title'])
         self.assertEqual(row['url'], fixtures.PAGE + '#publisher-named-feature')
 
+    def test_a_section_named_with_one_word_is_accepted(self):
+        payload = collision_feed(1).replace(b'#october-14-2026-5', b'#resumption')
+        row, = release_sources.parse_notes('claude-api', payload)
+        self.assertEqual((row['id'], row['url']), ('claude-api:resumption', fixtures.PAGE + '#resumption'))
+
     def test_numeric_collision_suffix_keeps_exact_publisher_link_id_day_and_own_body(self):
         original = release_sources.parse_notes('claude-api',fixtures.fixture())
         rows = feed_sources.parse_index('claude-api',collision_feed())
