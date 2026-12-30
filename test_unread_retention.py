@@ -281,6 +281,19 @@ class UnreadRetentionTests(unittest.TestCase):
                     if protect:
                         self.assertEqual(rows[1]["body"], post("OLD_UNREAD")["body"])
 
+    def test_a_feed_longer_than_the_history_limit_does_not_bring_read_posts_back(self):
+        items = [{"title": f"Post {index}", "url": f"https://fixture.invalid/{index}", "body": "", "published": ""} for index in range(4)]
+        with mock.patch.object(item_cache, "MAX_RSS_HISTORY_ITEMS", 2), contextlib.closing(dashboard.open_cache(Path(":memory:"))) as connection:
+            for _ in range(2):
+                dashboard.cache_items(connection, "a", items, 30)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM items").fetchone()[0], 4)
+                with connection:
+                    connection.execute("UPDATE items SET read = 1")
+            dashboard.cache_items(connection, "a", items, 30)
+            self.assertEqual(connection.execute("SELECT COUNT(*), SUM(read) FROM items").fetchone(), (4, 4))
+            dashboard.cache_items(connection, "a", items[:1], 30)  # Posts that left the feed still obey the limit.
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM items").fetchone()[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

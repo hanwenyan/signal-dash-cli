@@ -491,12 +491,14 @@ def cache_items(
                 f"DELETE FROM items WHERE {prunable} AND updated_at < ?",
                 (source_id, now - retain_days * TODAY_SECONDS),
             )
+            # A read post still in the feed stays: removed, it would return as unread.
+            limited_from = snapshot_start + len(items) if retain_unread else snapshot_start
             connection.execute(
-                f"""DELETE FROM items WHERE {prunable} AND item_id IN (
+                f"""DELETE FROM items WHERE {prunable} AND position >= ? AND item_id IN (
                    SELECT item_id FROM items WHERE {prunable}
                    ORDER BY position, updated_at DESC LIMIT -1 OFFSET ?
                 )""",
-                (source_id, source_id, MAX_RSS_HISTORY_ITEMS),
+                (source_id, limited_from, source_id, MAX_RSS_HISTORY_ITEMS),
             )
         else:
             # Use the snapshot's disjoint ordering range, not timestamps: an

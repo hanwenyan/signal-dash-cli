@@ -45,11 +45,11 @@ class MediaExtractor(HTMLParser):
         values = dict(attrs)
         if tag == "img":
             width, height = (values.get("width") or "").strip(), (values.get("height") or "").strip()
-            tiny = width.isdecimal() and height.isdecimal() and int(width) <= 16 and int(height) <= 16
+            tiny = all(size.isdecimal() and len(size) <= 5 and int(size) <= 16 for size in (width, height))
             if values.get("src") and not tiny:
-                self.images.append(html.unescape(values["src"] or ""))
+                self.images.append(values["src"] or "")
         elif values.get("href"):
-            self.links.append(html.unescape(values["href"] or ""))
+            self.links.append(values["href"] or "")
 
     handle_endtag = _checkpoint
     handle_data = _checkpoint

@@ -22,6 +22,7 @@ import hn_metadata
 PARSER_VERSION = "11"
 MAX_FEED_BYTES = 8 * 1024 * 1024
 MAX_FEED_ITEMS = 5000
+MAX_ENTITY_CHARS = 16
 XML_CHUNK_BYTES = 16384
 _SERIALIZE_CHECK_NODES = 256
 _PUBLISHER_CATEGORY_NODES = 64
@@ -218,6 +219,29 @@ def snapshot_digest(request_key: str, items: list[dict[str, str]]) -> str:
     return digest.hexdigest()
 
 
+def refuse_entity_expansion(payload: bytes) -> None:
+    """Refuse XML whose own entities could turn a small download into gigabytes.
+
+    Entities can only be declared before the first element, so this stops there.
+    A short one that stands for a character stays allowed.
+    """
+    parser, started = pyexpat.ParserCreate(), []
+
+    def declared(_name, _parameter, value, *_):
+        if value is not None and (len(value) > MAX_ENTITY_CHARS or re.search("&(?!#)|%", value)):
+            raise ValueError("Feed declares expanding XML entities; keeping cached content")
+    parser.EntityDeclHandler = declared
+    parser.StartElementHandler = lambda *_: started.append(True)
+    try:
+        for start in range(0, len(payload), XML_CHUNK_BYTES):
+            parser.Parse(payload[start:start + XML_CHUNK_BYTES], False)
+            if started:
+                return
+        parser.Parse(b"", True)  # Expat postpones a large token until the input ends.
+    except pyexpat.ExpatError:
+        return  # The real parser reports malformed XML.
+
+
 def _entries(payload, check, base_url='', budget=None):
     if check is not None:
         check()
@@ -288,6 +312,7 @@ def parse_feed(payload: bytes, *, check=None, base_url='') -> list[dict[str, str
         raise ValueError("RSS/Atom feed exceeds the 8 MiB resource limit; keeping cached content")
     if pyexpat.version_info < (2, 6, 0):
         raise ValueError("RSS/Atom requires Expat 2.6.0 or newer; update Python's XML library; keeping cached content")
+    refuse_entity_expansion(payload)
     items: list[dict[str, str]] = []
     # A publisher can point independent updates at one reusable history page.
     # Keep URL-only article deduplication unless this snapshot supplies positive

@@ -17,6 +17,8 @@ import re
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
+from rss_sources import refuse_entity_expansion
+
 RELEASE_URLS = {
     "openai-api": "https://developers.openai.com/api/docs/changelog.md",
     "gemini-api": "https://aistudio.google.com/docs/changelog.md",
@@ -782,6 +784,7 @@ def _deepseek(root: _Node) -> list[dict[str, str]]:
 
 def _claude_feed(payload: bytes) -> list[dict[str, str]]:
     """Use the official daily RSS archive, including fixed-link content edits."""
+    refuse_entity_expansion(payload)
     root = ET.fromstring(payload)
     channels = root.findall("channel")
     if root.tag != "rss" or len(channels) != 1:
@@ -839,6 +842,7 @@ def _claude_feed(payload: bytes) -> list[dict[str, str]]:
 
 def _cohere_feed(payload: bytes) -> list[dict[str, str]]:
     """Read every native RSS record, not the paginated HTML/undated MD export."""
+    refuse_entity_expansion(payload)
     root = ET.fromstring(payload)
     channels = root.findall("channel")
     if root.tag != "rss" or len(channels) != 1:

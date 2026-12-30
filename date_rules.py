@@ -10,6 +10,7 @@ import re
 
 DAY_SECONDS = 86400
 _DAY = re.compile(r'\d{4}-\d{2}-\d{2}')
+_MAIL = re.compile(r'(?:[A-Za-z]+,|\d{1,2} [A-Za-z]{3} \d{4} )')  # The weekday is optional.
 
 
 def day_only(value):
@@ -20,7 +21,7 @@ def seconds(value):
     if not isinstance(value,str) or not value:
         return None
     try:
-        stamp = parsedate_to_datetime(value) if ',' in value else datetime.fromisoformat(value.replace('Z','+00:00'))
+        stamp = parsedate_to_datetime(value) if ',' in value or _MAIL.match(value) else datetime.fromisoformat(value.replace('Z','+00:00'))
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
         return stamp.timestamp()

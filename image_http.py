@@ -6,6 +6,7 @@ It does not import the dashboard or its UI/database/feed dependency graph.
 """
 import json
 import sys
+from urllib.error import HTTPError
 
 from image_previews import MAX_REQUEST_BYTES
 from http_client import fetch_url
@@ -30,5 +31,6 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print(f'{type(error).__name__}: {error}', file=sys.stderr)
+        # The reason phrase of an HTTP error is the server's own text.
+        print(f'HTTP {error.code}' if isinstance(error, HTTPError) else f'{type(error).__name__}: {error}', file=sys.stderr)
         raise SystemExit(1) from None
