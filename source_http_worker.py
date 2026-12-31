@@ -16,6 +16,7 @@ MAX_REQUEST_BYTES = 16 * 1024
 MAX_STATUS_BYTES = 4096
 HTTP_SECONDS = 20
 FIELDS = frozenset({"url", "headers", "data", "max_bytes", "allow_redirects", "user_agent", "want_metadata"})
+OPTIONAL_FIELDS = frozenset({"truncate"})
 
 
 def arm_deadline(seconds=HTTP_SECONDS):
@@ -37,7 +38,7 @@ def request_options(payload):
 
 
 def validate_options(value):
-    if not isinstance(value, dict) or set(value) != FIELDS:
+    if not isinstance(value, dict) or set(value) - OPTIONAL_FIELDS != FIELDS:
         raise ValueError("invalid source HTTP request fields")
     url, headers = value["url"], value["headers"]
     if (not isinstance(url, str) or not 1 <= len(url) <= 8192
@@ -57,7 +58,8 @@ def validate_options(value):
         raise ValueError("invalid source HTTP agent")
     if type(value["max_bytes"]) is not int or not 1 <= value["max_bytes"] <= http_client.MAX_RESPONSE_BYTES:
         raise ValueError("invalid source HTTP response budget")
-    if type(value["allow_redirects"]) is not bool or type(value["want_metadata"]) is not bool:
+    if type(value["allow_redirects"]) is not bool or type(value["want_metadata"]) is not bool \
+            or type(value.get("truncate", False)) is not bool:
         raise ValueError("invalid source HTTP policy")
     data = value["data"]
     if data is not None:
@@ -88,7 +90,7 @@ def main():
             options["url"], headers=options["headers"], data=data,
             max_bytes=options["max_bytes"], allow_redirects=options["allow_redirects"],
             response_metadata=metadata if options["want_metadata"] else None,
-            _user_agent=options["user_agent"],
+            truncate=options.get("truncate", False), _user_agent=options["user_agent"],
         )
     except http_client.SourceNotModified:
         emit("not_modified", metadata)

@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import gzip
+import os
 import io
 import json
 from pathlib import Path
@@ -85,6 +86,18 @@ class HTTPClientTests(unittest.TestCase):
                 with self.subTest(path=fetch.__module__, kind=kind), self.assertRaisesRegex(ValueError, "limit"):
                     self.invoke(fetch, result, max_bytes=100)
                 self.assertTrue(result.closed)
+
+    def test_truncate_returns_the_start_of_a_long_body_within_the_same_cap(self):
+        body = b"ab" * 100
+        for fetch in (dashboard.fetch_url, http_client.fetch_url):
+            for result in (response(body, Content_Length="200", url=URL), response(body, url=URL),
+                           response(gzip.compress(body), Content_Encoding="gzip", url=URL)):
+                with self.subTest(path=fetch.__module__):
+                    self.assertEqual(self.invoke(fetch, result, max_bytes=150, truncate=True)[0], body[:150])
+            # Half a gzip stream cannot be read, so its own size limit still holds.
+            packed = gzip.compress(os.urandom(300))
+            with self.assertRaisesRegex(ValueError, "limit"):
+                self.invoke(fetch, response(packed, Content_Encoding="gzip", url=URL), max_bytes=150, truncate=True)
 
     def test_both_paths_reject_unsupported_encoding_and_do_not_publish_metadata(self):
         for fetch in (dashboard.fetch_url, http_client.fetch_url):

@@ -59,7 +59,7 @@ class SourceTransport:
             raise SourceCancelled("source preparation cancelled") from None
 
     def fetch(self, url, *, headers=None, data=None, max_bytes=http_client.MAX_RESPONSE_BYTES,
-              response_metadata=None, allow_redirects=True, user_agent=None, timeout=None):
+              response_metadata=None, allow_redirects=True, user_agent=None, timeout=None, truncate=False):
         seconds = self.timeout if timeout is None else timeout
         if (type(seconds) not in (int, float) or not math.isfinite(seconds)
                 or not 0 < seconds <= self.timeout):
@@ -75,6 +75,8 @@ class SourceTransport:
                    "max_bytes": max_bytes, "allow_redirects": allow_redirects,
                    "user_agent": http_client.http_user_agent() if user_agent is None else user_agent,
                    "want_metadata": response_metadata is not None}
+        if truncate:
+            request["truncate"] = True
         validate_options(request)  # Bound individual fields before JSON allocation.
         encoded = json.dumps(request, ensure_ascii=True).encode("ascii")
         if len(encoded) > MAX_REQUEST_BYTES:

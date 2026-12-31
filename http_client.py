@@ -116,11 +116,13 @@ def fetch_url(
     max_bytes: int = MAX_RESPONSE_BYTES,
     response_metadata: dict[str, str] | None = None,
     allow_redirects: bool = True,
+    truncate: bool = False,
     *,
     _validator: Callable[[str], None] | None = None,
     _redirect_handler: Callable[[bool], urllib.request.HTTPRedirectHandler] | None = None,
     _user_agent: str | None = None,
 ) -> bytes:
+    """Read one public URL. truncate returns the first max_bytes of a longer body instead of refusing it."""
     (_validator or validate_public_http_url)(url)
     request_headers = {
         "User-Agent": http_user_agent() if _user_agent is None else _user_agent,
@@ -148,20 +150,21 @@ def fetch_url(
         if response_metadata is not None and final_url!=url:
             metadata['response_url']=safe_response_url(final_url)
         length = response.headers.get("Content-Length")
-        if length and length.isdecimal() and int(length) > max_bytes:
+        if length and length.isdecimal() and int(length) > max_bytes and not truncate:
             raise ValueError(f"response exceeds {max_bytes // (1024 * 1024)} MiB limit")
         encoding = response.headers.get("Content-Encoding", "").strip().lower()
         payload = response.read(max_bytes + 1)
-    if len(payload) > max_bytes:
+    compressed_body = encoding in {"gzip", "x-gzip"} or (encoding in {"", "identity"} and payload.startswith(b"\x1f\x8b"))
+    if len(payload) > max_bytes and (compressed_body or not truncate):
         raise ValueError(f"response exceeds {max_bytes // (1024 * 1024)} MiB limit")
     # Some feed CDNs omit Content-Encoding despite sending a gzip stream.
-    if encoding in {"gzip", "x-gzip"} or (encoding in {"", "identity"} and payload.startswith(b"\x1f\x8b")):
+    if compressed_body:
         with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as compressed:
             payload = compressed.read(max_bytes + 1)
-        if len(payload) > max_bytes:
+        if len(payload) > max_bytes and not truncate:
             raise ValueError(f"decompressed response exceeds {max_bytes // (1024 * 1024)} MiB limit")
     elif encoding not in {"", "identity"}:
         raise ValueError(f"unsupported HTTP content encoding: {encoding}")
     if response_metadata is not None:
         response_metadata.update(metadata)
-    return payload
+    return payload[:max_bytes]

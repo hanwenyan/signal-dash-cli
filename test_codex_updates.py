@@ -74,6 +74,21 @@ class CodexProductSourceTests(unittest.TestCase):
         self.assertEqual(feed_sources.index_bytes('codex-updates'),8*1024*1024)
         self.assertEqual(feed_sources.index_bytes('claude-api'),feed_sources.MAX_INDEX_BYTES)
 
+    def test_an_oversized_feed_keeps_its_newest_complete_updates(self):
+        backwards=feed(6)  # The fixture is oldest first; the publisher is newest first.
+        root=ET.fromstring(backwards);channel=root.find('channel');items=channel.findall('item')
+        for item in items:channel.remove(item)
+        for item in reversed(items):channel.append(item)
+        whole=ET.tostring(root);full=parsed(whole)
+        third=[end for end in range(len(whole)) if whole.startswith(b'</item>',end)][2]+len(b'</item>')
+        for limit,count in ((third,3),(third-1,2),(third+20,3)):
+            for payload in (whole,whole[:limit]):  # Uncut, and cut by the transport.
+                with self.subTest(limit=limit), mock.patch.object(product_sources,'MAX_PAGE_BYTES',limit):
+                    self.assertEqual(parsed(payload),full[:count])
+        self.assertEqual(len(parsed(backwards)),6)
+        with mock.patch.object(product_sources,'MAX_PAGE_BYTES',len(backwards)-40), self.assertRaisesRegex(ValueError,'newest first'):
+            parsed(backwards)
+
     def test_cli_releases_in_html_become_readable_text(self):
         body=('<h2>New Features</h2>\n<ul><li>Press <code>a &lt; b</code> (<a data-id="1" href="https://github.com/x">#1</a>)</li></ul>'
               '<script>RUN_ME</script><img src="https://fixture.invalid/a.png">')
@@ -178,6 +193,7 @@ class CodexProductSourceTests(unittest.TestCase):
         for call in fetch.call_args_list:
             self.assertEqual(call.args,(URL,))
             self.assertEqual(call.kwargs['max_bytes'],8*1024*1024)
+            self.assertTrue(call.kwargs['truncate'])
         self.assertEqual(len(first.items),3)
         self.assertIsNone(second.items)
         self.assertEqual(first.feed_digest,second.feed_digest)
@@ -221,7 +237,7 @@ class CodexProductSourceTests(unittest.TestCase):
     def test_bounds_and_worker_cancellation_never_certify_a_partial_product_snapshot(self):
         with mock.patch.object(product_sources,'MAX_NOTES',2), self.assertRaisesRegex(ValueError,'complete update collection'):
             parsed(feed(3))
-        with mock.patch.object(product_sources,'MAX_PAGE_BYTES',10), self.assertRaisesRegex(ValueError,'8 MiB'):
+        with mock.patch.object(product_sources,'MAX_PAGE_BYTES',10), self.assertRaisesRegex(ValueError,'no complete update'):
             parsed(feed())
         with closing(source_transport.SourceTransport()) as owner:
             owner.close()

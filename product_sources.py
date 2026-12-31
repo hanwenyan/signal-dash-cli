@@ -39,16 +39,27 @@ def _anchor(url):
     return parts.fragment
 
 
+def _newest(payload):
+    """The complete entries at the start of a feed that outgrew the limit."""
+    end=payload[:MAX_PAGE_BYTES].rfind(b'</item>')
+    if end<0:
+        raise ValueError('Product changelog has no complete update within its size limit; keeping cached content')
+    return payload[:end]+b'</item></channel></rss>'
+
+
 def parse_updates(provider, payload, *, check=None):
     if provider not in URLS:
         raise ValueError('Unknown product changelog provider; keeping cached content')
     if provider == 'claude-product':
         return claude_products.parse_updates(payload, check=check)
-    if len(payload)>MAX_PAGE_BYTES:
-        raise ValueError('Product changelog exceeds the 8 MiB limit; keeping cached content')
+    if cut:=len(payload)>=MAX_PAGE_BYTES:  # A longer response arrives cut to exactly the limit.
+        payload=_newest(payload)
     records=rss_sources.parse_feed(payload,check=check)
     if not records or len(records)>MAX_NOTES:
         raise ValueError('Product changelog lacks a supported complete update collection; keeping cached content')
+    # Only old entries may be lost; an oldest-first feed would lose the news.
+    if cut and (date_rules.seconds(records[0]['published']) or 0)<(date_rules.seconds(records[-1]['published']) or 0):
+        raise ValueError('Oversized product changelog is not newest first; keeping cached content')
     result,seen=[],set()
     for record in records:
         if check is not None:check()

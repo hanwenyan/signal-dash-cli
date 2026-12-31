@@ -615,13 +615,13 @@ complete supplied note text and dates, and uses `[PRODUCT UPDATE]` in the reader
 An edited note becomes unread again; saved/hidden state and unchanged notes
 stay intact. Markdown examples remain plain text rather than executing markup.
 CLI releases arrive as HTML and are kept as their readable text.
-Malformed, headline-only, unsafe-link or over-limit snapshots retain the last
-good cache. Limits are 8 MiB and 500 supplied notes, not a silent first-100 slice.
+Malformed, headline-only or unsafe-link snapshots retain the last good cache.
+Only the first 8 MiB is read: the feed lists newest first, so past that size the
+oldest updates are left out. More than 500 updates in that part are refused.
 
 On December 30, 2026 the feed had 211 updates in 4.6 MB (390 KB compressed),
 nearly all of it CLI releases since September, growing by about 1 MB a month. At
-that rate it reaches the 8 MiB limit, which is also the limit for any response,
-in three to four months. Unchanged-content detection avoids item rewrites, not transfer.
+that rate it passes 8 MiB around April 2027 and keeps loading. Unchanged-content detection avoids item rewrites, not transfer.
 Private sources are not activated or rewritten automatically; `--check-sources`
 lists this as an optional missing default when applicable.
 

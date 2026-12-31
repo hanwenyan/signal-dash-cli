@@ -583,6 +583,8 @@ def fetch_source_metadata(
     response_metadata: dict[str, str] | None = None,
 ) -> bytes:
     options: dict[str, object] = {"max_bytes": feed_sources.index_bytes(source.get("provider", ""))}
+    if source.get("provider") in feed_sources.INDEX_BYTES:
+        options["truncate"] = True  # The parser keeps the newest complete entries.
     request_headers = dict(headers or {})
     if source["type"] == "sec":
         if url != finance_sources.submissions_url(source["cik"]):
@@ -1003,20 +1005,22 @@ def fetch_url(
     max_bytes: int = MAX_RESPONSE_BYTES,
     response_metadata: dict[str, str] | None = None,
     allow_redirects: bool = True,
+    truncate: bool = False,
 ) -> bytes:
+    extra = {"truncate": True} if truncate else {}
     # Background HTTP has an owned total deadline; synchronous callers retain
     # the shared transport and the facade's established override points.
     if transport := source_transport.current():
         return transport.fetch(
             url, headers=headers, data=data, max_bytes=max_bytes,
             response_metadata=response_metadata, allow_redirects=allow_redirects,
-            user_agent=http_user_agent(),
+            user_agent=http_user_agent(), **extra,
         )
     return http_client.fetch_url(
         url, headers=headers, data=data, max_bytes=max_bytes,
         response_metadata=response_metadata, allow_redirects=allow_redirects,
         _validator=validate_public_http_url, _redirect_handler=PublicRedirectHandler,
-        _user_agent=http_user_agent(),
+        _user_agent=http_user_agent(), **extra,
     )
 
 
